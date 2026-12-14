@@ -25,16 +25,16 @@
     "mac": {
       "category": "public.app-category.productivity",
       "icon": "assets/app-icon.png",
-      "identity": "-",
+      "identity": "Apple Development",
+      "type": "development",
       "extendInfo": {
+        "NSRemovableVolumesUsageDescription": "Agent Slack opens project folders and runs sessions on your connected drives.",
+        "NSNetworkVolumesUsageDescription": "Agent Slack opens project folders stored on network volumes.",
         "NSMicrophoneUsageDescription": "Agent Slack uses your microphone for voice chat with your local agent."
       },
       "hardenedRuntime": true,
       "entitlements": "entitlements.mac.plist",
       "entitlementsInherit": "entitlements.mac.plist",
-      "signIgnore": [
-        "Resources/backend/agent-slack-backend$"
-      ],
       "target": [
         {
           "target": "dmg",

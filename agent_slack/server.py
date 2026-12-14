@@ -5,7 +5,10 @@ import mimetypes
 import os
 import re
 import secrets
+import select
+import socket
 import sys
+import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -14,8 +17,8 @@ from uuid import uuid4
 
 from .realtime.protocol import ConnectionClosed, WebSocketConnection, handshake_response
 from .realtime.session import VoiceSession
-from .mcp_server import AgentSlackMCP, handle_jsonrpc
-from .auth import AuthStore
+from .mcp_server import AgentSlackMCP, handle_jsonrpc, get_host_remote_setting, set_host_remote_setting
+from .auth import AuthStore, REMEMBER_SECONDS
 from .servers import AgentServerManager
 from .host_sessions import (
     _final_fingerprint, _session_files, _summary, get_host_session, get_host_subagent, is_subagent_session, host_session_resume_status,
@@ -88,7 +91,7 @@ def _openapi_document() -> dict:
         "/auth/login": {"post": {"summary": "Sign in to the web UI or enroll an iOS device"}},
         "/auth/verify": {"get": {"summary": "Validate the current browser or device credential"}},
         "/auth/password": {"post": {"summary": "Change the account password"}},
-        "/auth/revoke-devices": {"post": {"summary": "Sign out all registered iOS devices"}},
+        "/auth/revoke-devices": {"post": {"summary": "Sign out browsers and iOS devices"}},
         "/health": {"get": {"summary": "Service health and active agent system"}},
         "/servers": {
             "get": {"summary": "List registered agent systems"},
@@ -263,10 +266,13 @@ class _Handler(BaseHTTPRequestHandler):
             return self._json({"error": "Authentication required", "code": "authentication_required"}, status=401)
         if path == "/api/runners":
             try:
-                return self._json(self._active_app().runner_options())
-            except KeyError:
+                options = self._active_app().runner_options()
+            except LookupError:
                 from .runners import list_runners
-                return self._json(list_runners())
+                options = list_runners()
+            return self._json({**options, "native_session_models": True})
+        if path == "/api/host-remote":
+            return self._json(get_host_remote_setting(self.manager))
         if path == "/api/permissions":
             return self._json({"permissions": permissions.store.list()})
         if path == "/api/push/config":
@@ -353,6 +359,12 @@ class _Handler(BaseHTTPRequestHandler):
             return self._serve_file(file_path, filename=file_path.name, inline=True)
         if not path.startswith("/api/"):
             return self._serve_static(path)
+        if path == "/api/host-sessions/options":
+            from .session_options import options
+            try:
+                return self._json(options(self.manager, parse_qs(parsed.query).get("q", [""])[0]))
+            except ValueError as exc:
+                return self._json({"error": str(exc)}, status=400)
         if path == "/api/host-sessions":
             return self._json({"sessions": TitleStore(self.manager.data_root).apply(list_host_sessions())})
         match = re.fullmatch(r"/api/host-sessions/([^/]+)/subagents/([^/]+)", path)
@@ -365,6 +377,9 @@ class _Handler(BaseHTTPRequestHandler):
                 after = int((parse_qs(parsed.query).get("after") or ["-1"])[0])
             except ValueError:
                 return self._json({"error": "after must be an integer"}, status=400)
+            request_id = parse_qs(parsed.query).get("request_id", [""])[0]
+            if request_id:
+                return self._json(host_session_resume_status(match.group(1), after, request_id))
             return self._json(host_session_resume_status(match.group(1), after))
         match = re.fullmatch(r"/api/host-sessions/([^/]+)", path)
         if match:
@@ -460,7 +475,14 @@ class _Handler(BaseHTTPRequestHandler):
             query = parse_qs(parsed.query)
             try: wait = min(110.0, max(0.0, float((query.get("wait") or [100])[0])))
             except ValueError: wait = 100.0
-            return self._json(permissions.store.wait(record["request_id"], wait))
+            deadline = time.monotonic() + wait
+            while time.monotonic() < deadline:
+                if permissions.store.wait(record["request_id"], min(0.5, max(0.0, deadline - time.monotonic()))).get("decision") != "none":
+                    break
+                if self._client_disconnected():
+                    permissions.store.cancel(record["request_id"])
+                    return
+            return self._json(permissions.store.wait(record["request_id"], 0))
         match = re.fullmatch(r"/api/permissions/([^/]+)/decision", path)
         if match:
             # Approving a tool call is security-critical: require the normal login before anything else.
@@ -485,15 +507,16 @@ class _Handler(BaseHTTPRequestHandler):
             payload = self._read_json_body()
             device_name = str(payload.get("device_name") or "").strip() or None
             try:
-                token, is_device = self.auth.login(str(payload.get("password") or ""), device_name)
+                remember = payload.get("remember") is True
+                token, is_device = self.auth.login(str(payload.get("password") or ""), device_name, remember=remember)
             except PermissionError as exc:
                 return self._json({"error": str(exc)}, status=401)
             if is_device:
                 return self._json({"token": token, "device": True})
-            return self._json({"ok": True}, headers={"Set-Cookie": self._session_cookie(token, 1209600)})
+            return self._json({"ok": True}, headers={"Set-Cookie": self._session_cookie(token, REMEMBER_SECONDS if remember else 1209600)})
         if path == "/api/auth/logout":
             cookie = self._cookie_token()
-            self.auth.sessions.pop(cookie or "", None)
+            self.auth.logout(cookie)
             return self._json({"ok": True}, headers={"Set-Cookie": self._session_cookie("", 0)})
         if path == "/api/auth/password":
             if not self._request_authorized():
@@ -512,6 +535,15 @@ class _Handler(BaseHTTPRequestHandler):
             return self._json({"revoked": self.auth.revoke_devices()})
         if path.startswith("/api/") and not path.startswith("/api/auth/") and not self._request_authorized():
             return self._json({"error": "Authentication required", "code": "authentication_required"}, status=401)
+        if path == "/api/host-remote":
+            payload = self._read_json_body()
+            if not isinstance(payload, dict) or not isinstance(payload.get("enabled"), bool):
+                return self._json({"error": "enabled must be a boolean"}, status=400)
+            current = get_host_remote_setting(self.manager)
+            if current["forced_off"] and payload["enabled"]:
+                result = current
+                return self._json({"error": "Remote host sessions are disabled by AGENT_SLACK_REMOTE_HOST_SESSIONS=0", **result}, status=409)
+            return self._json(set_host_remote_setting(self.manager, payload["enabled"]))
         if path in {"/api/push/subscribe", "/api/push/unsubscribe", "/api/push/test"}:
             try:
                 push_body_length = int(self.headers.get("Content-Length", "0") or 0)
@@ -560,7 +592,7 @@ class _Handler(BaseHTTPRequestHandler):
                 if not request and declared > 0:
                     # `_read_json_body` turns an unparseable body into {}, which would look like a notification and get a silent 202.
                     return self._json({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}, status=400)
-                response = handle_jsonrpc(AgentSlackMCP(self.manager), request)
+                response = handle_jsonrpc(AgentSlackMCP(self.manager, enable_remote_host_sessions=True), request)
             except Exception as exc:
                 response = {"jsonrpc": "2.0", "id": request.get("id") if isinstance(request, dict) else None,
                             "error": {"code": -32000, "message": str(exc)}}
@@ -570,6 +602,15 @@ class _Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             return self._json(response)
+        if path == "/api/host-sessions":
+            from .session_options import start
+            payload = self._read_json_body()
+            try:
+                return self._json(start(self.manager, str(payload.get("directory") or ""),
+                                        str(payload.get("provider") or ""), str(payload.get("model") or ""),
+                                        str(payload.get("body") or ""), str(payload.get("request_id") or "")))
+            except (OSError, ValueError) as exc:
+                return self._json({"error": str(exc)}, status=400)
         match = re.fullmatch(r"/api/host-sessions/([^/]+)/resume/cancel", path)
         if match:
             try:
@@ -602,9 +643,11 @@ class _Handler(BaseHTTPRequestHandler):
                             deep_link=f"#host={result.get('session_id') or session_id}",
                         )
                 return self._json(start_host_session_resume(session_id, str(payload.get("body") or ""),
-                                                            push_resume_finished, str(payload.get("request_id") or "") or None))
+                                                            push_resume_finished, str(payload.get("request_id") or "") or None,
+                                                            **({"model": str(payload["model"])} if payload.get("model") else {}),
+                                                            **({"queue_if_busy": True} if payload.get("queue_if_busy") is True else {})))
             except KeyError as exc:
-                return self._json({"error": str(exc).strip("'")}, status=404)
+                return self._json({"error": str(exc).strip("'"), "code": "host_session_not_found"}, status=404)
             except ValueError as exc:
                 return self._json({"error": str(exc)}, status=400)
         if path == "/api/servers":
@@ -1092,6 +1135,14 @@ class _Handler(BaseHTTPRequestHandler):
                 return value
         return None
 
+    def _client_disconnected(self) -> bool:
+        """True when the caller closed its connection while we were holding the response (hook was killed)."""
+        try:
+            readable, _, _ = select.select([self.connection], [], [], 0)
+            return bool(readable) and self.connection.recv(1, socket.MSG_PEEK) == b""
+        except (OSError, ValueError):
+            return True
+
     def _request_authorized(self) -> bool:
         authorization = self.headers.get("Authorization", "")
         bearer = authorization[7:].strip() if authorization.lower().startswith("bearer ") else None
@@ -1142,6 +1193,9 @@ class _Handler(BaseHTTPRequestHandler):
         rel = "index.html" if path in {"/", ""} else path.lstrip("/")
         file_path = (self.manager.static_root / rel).resolve()
         if not str(file_path).startswith(str(self.manager.static_root.resolve())) or not file_path.exists():
+            # Discovery clients interpret a 200 here as actual OAuth metadata.
+            if rel.startswith(".well-known/"):
+                return self._json({"error": "not found"}, status=404)
             file_path = self.manager.static_root / "index.html"
         return self._serve_file(file_path)
 
@@ -1193,6 +1247,9 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 class AgentSlackHTTPServer(ThreadingHTTPServer):
+    # A proxy can open a connection per script, icon and API call at startup.
+    # The default five pending connections cause resets during these bursts.
+    request_queue_size = 128
     allow_reuse_address = True
     daemon_threads = True
 
@@ -1223,7 +1280,7 @@ def run_server(
     watcher.start()
     print(f"Agent Slack running at http://{host}:{port}")
     if not _Handler.auth.status()["password_set"]:
-        print("First-run password setup is available in the Agent Slack macOS app.")
+        print("Remote access requires a password set in the Agent Slack macOS app.")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

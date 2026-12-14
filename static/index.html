@@ -23,7 +23,7 @@
         <h2 id="authTitle">Sign in to Agent Slack</h2>
         <p id="authHelp" class="dialog-help">Enter the password configured in the macOS app.</p>
         <label id="authPasswordLabel">Password<input id="authPassword" type="password" autocomplete="current-password" required /></label>
-        <label id="authConfirmLabel" hidden>Confirm password<input id="authConfirm" type="password" autocomplete="new-password" /></label>
+        <label id="rememberLabel" class="checkbox-label"><input id="rememberBrowser" type="checkbox" /> Trust this device for 90 days</label>
         <p id="authError" class="form-error" hidden></p>
         <button id="authSubmit" type="submit">Sign in</button>
       </form>
@@ -55,6 +55,7 @@
             </button>
           </div>
         </div>
+        <button type="button" id="newHostSessionBtn" class="secondary-button">＋ New session</button>
         <section class="sidebar-section">
           <div class="section-heading">
             <h2 id="chatListHeading">Direct Messages</h2>
@@ -107,7 +108,7 @@
               <button id="chatMoreBtn" class="mobile-only header-icon-btn" type="button" aria-controls="chatActionsMenu" aria-expanded="false" aria-label="More actions" title="More actions">
                 <svg aria-hidden="true" viewBox="0 0 24 24" width="22" height="22" fill="currentColor"><circle cx="5" cy="12" r="1.8" /><circle cx="12" cy="12" r="1.8" /><circle cx="19" cy="12" r="1.8" /></svg>
               </button>
-              <button id="chatInfoBtn" class="header-icon-btn chat-info-btn" type="button" title="Chat information" aria-label="Chat information">&#9432;</button>
+              <button id="chatInfoBtn" class="header-icon-btn chat-info-btn" type="button" title="Chat information" aria-label="Chat information"><svg aria-hidden="true" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5v.1"/></svg></button>
             </div>
           </header>
           <section id="messages" class="messages"></section>
@@ -119,14 +120,15 @@
               <input id="objectiveInput" class="objective-input" placeholder="Objective for the next run or meeting (optional)" hidden />
               <div id="chatRunnerSettings" class="chat-runner-settings" hidden><label>Agent <select id="chatRunnerSelect"></select></label><label>Model <select id="chatModelSelect"></select></label></div>
               <div class="message-input-wrap">
-                <textarea id="messageInput" rows="1" placeholder="Message · @ mention · /path to attach"></textarea>
+                <textarea id="messageInput" rows="1" placeholder="Message · @mention · /path"></textarea>
                 <div id="mentionMenu" class="mention-menu" role="listbox" hidden></div>
               </div>
               <div class="composer-toolbar">
                 <input id="attachInput" type="file" multiple hidden />
-                <button id="attachBtn" class="toolbar-btn attach-button" type="button" aria-label="Attach files" title="Attach files">📎</button>
-                <button id="voiceBtn" class="voice-button" type="button" title="Start voice input" aria-label="Start voice input">&#127908;</button>
+                <button id="attachBtn" class="toolbar-btn attach-button" type="button" aria-label="Attach files" title="Attach files"><svg aria-hidden="true" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 11.5 12 20a6 6 0 0 1-8.5-8.5l9-9a4 4 0 0 1 5.7 5.7l-9 9a2 2 0 0 1-2.8-2.8l8-8"/></svg></button>
+                <button id="voiceBtn" class="voice-button" type="button" title="Start voice input" aria-label="Voice input" aria-pressed="false"><svg aria-hidden="true" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4M9 22h6"/></svg></button>
                 <button id="objectiveToggleBtn" class="toolbar-btn" type="button" aria-controls="objectiveInput" aria-expanded="false" title="Set an objective for the next run or meeting">Objective</button>
+                <select id="hostTurnModel" aria-label="Model for this message" title="Model for this message" hidden><option value="">Session default</option></select>
                 <span id="voiceStatus" class="voice-status" aria-live="polite" hidden><span class="voice-status-dot"></span><span id="voiceStatusText"></span></span>
                 <button id="sendBtn" class="send-button">Send</button>
               </div>
@@ -136,12 +138,15 @@
 
         <section id="chatModePane" class="mode-pane" hidden>
           <header class="chat-header">
+            <button id="chatHistoryBtn" class="mobile-only header-icon-btn" type="button" aria-controls="chatModeSessions" aria-expanded="false" aria-label="Chat history">
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16" /></svg>
+            </button>
             <div class="chat-heading">
               <h2>Chat</h2>
+              <span id="chatIndexStatus" class="section-meta" role="status"></span>
               <p class="muted">Read, search and reason on this workspace. No files change and no commands run.</p>
             </div>
             <div class="chat-actions chat-actions-inline">
-              <span id="chatIndexStatus" class="section-meta"></span>
               <button id="chatIndexBuildBtn" type="button">Build Index</button>
               <button id="chatNewSessionBtn" type="button">New Chat</button>
             </div>
@@ -153,10 +158,10 @@
           <footer class="composer">
             <div class="composer-box">
               <div class="message-input-wrap">
-                <textarea id="chatModeInput" rows="1" placeholder="Ask about this workspace · /path to attach"></textarea>
+                <textarea id="chatModeInput" rows="1" placeholder="Ask about this workspace"></textarea>
               </div>
               <div class="composer-toolbar">
-                <button id="chatVoiceBtn" class="voice-button" type="button" title="Start voice conversation" aria-label="Start voice conversation">&#127908;</button>
+                <button id="chatVoiceBtn" class="voice-button" type="button" title="Start voice conversation" aria-label="Voice conversation" aria-pressed="false"><svg aria-hidden="true" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4M9 22h6"/></svg></button>
                 <span id="chatVoiceStatus" class="voice-status" aria-live="polite" hidden><span class="voice-status-dot"></span><span id="chatVoiceStatusText"></span></span>
                 <button id="chatCancelBtn" class="danger-button toolbar-btn" type="button" hidden>Stop</button>
                 <button id="chatSendBtn" class="send-button">Send</button>
@@ -166,8 +171,26 @@
         </section>
       </main>
 
-      <button id="mobileSidebarBackdrop" class="mobile-sidebar-backdrop" type="button" aria-label="Close people drawer" hidden></button>
+      <button id="mobileSidebarBackdrop" class="mobile-sidebar-backdrop" type="button" aria-label="Close conversations" hidden></button>
     </div>
+
+    <dialog id="nativeDialog">
+      <form id="nativeForm">
+        <h3>New session</h3>
+        <label>Directory
+          <input id="nativeDirectory" required autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="Folder name or full path" list="nativeDirectories" />
+          <datalist id="nativeDirectories"></datalist>
+        </label>
+        <label>Provider <select id="nativeProvider" required></select></label>
+        <label>Model <select id="nativeModel"></select></label>
+        <label>First message <textarea id="nativePrompt" rows="3" required placeholder="What should the agent do?"></textarea></label>
+        <p id="nativeError" role="alert" class="form-error" hidden></p>
+        <menu>
+          <button id="nativeCancel" type="button">Cancel</button>
+          <button id="nativeStart" class="primary-button" type="submit">Start session</button>
+        </menu>
+      </form>
+    </dialog>
 
     <dialog id="chatDialog">
       <form method="dialog" id="chatForm">
@@ -214,11 +237,11 @@
         <p id="serverFormError" class="form-error" hidden></p>
         <button id="openChannelSettingsBtn" type="button" class="secondary-button">Channel Settings</button>
         <section class="integration-card">
-          <div class="integration-card-heading"><div><strong>Account password</strong><small>Protects browser and iOS access. The macOS app stays signed in.</small></div></div>
+          <div class="integration-card-heading"><div><strong>Account password</strong><small>Only needed for browsers and iOS. Changing it signs out remote devices.</small></div></div>
           <label>Current password<input id="currentPassword" type="password" autocomplete="current-password" /></label>
           <label>New password<input id="newPassword" type="password" autocomplete="new-password" minlength="10" /></label>
           <button id="changePasswordBtn" type="button" class="secondary-button">Change password</button>
-          <button id="revokeDevicesBtn" type="button" class="danger-button">Sign out all iOS devices</button>
+          <button id="revokeDevicesBtn" type="button" class="danger-button">Sign out all browsers and iOS devices</button>
           <p id="passwordSettingsStatus" class="muted" role="status"></p>
         </section>
         <section class="integration-card">
@@ -233,6 +256,8 @@
             <div><strong>ChatGPT / OpenAI MCP Tunnel</strong><small>Agent Slack starts the local MCP server automatically.</small></div>
             <button id="configureTunnelBtn" type="button" class="secondary-button">Configure</button>
           </div>
+          <label class="checkbox-label"><input id="remoteHostSessionsEnabled" type="checkbox" /> Allow ChatGPT tunnel to list, read, and resume native host sessions, suggest directories and start new sessions</label>
+          <small id="remoteHostSessionsStatus" class="muted" role="status">Remote host sessions are off by default.</small>
           <p id="tunnelSummary" class="muted integration-summary">Not configured</p>
           <div class="integration-card-heading integration-card-heading-secondary">
             <div><strong>Claude local MCP</strong><small>Install a project-scoped stdio MCP entry for Claude Desktop or Claude Code.</small></div>

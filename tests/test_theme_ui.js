@@ -47,9 +47,9 @@ test("home-screen metadata and manifest use relative working icons", () => {
 });
 
 test("responsive drawer, type, sheets, and reduced motion have the required contracts", () => {
-  assert.match(mobile, /const DRAWER_MAX = 639/);
+  assert.match(mobile, /const DRAWER_MAX = 1023/);
   assert.match(mobile, /function isDrawerViewport/);
-  assert.match(css, /@media \(max-width: 639px\)/);
+  assert.match(css, /@media \(max-width: 1023px\)/);
   assert.match(css, /width:\s*min\(88vw, 400px\)/);
   assert.match(css, /\.message-content\s*\{[^}]*font-size:\s*17px;\s*line-height:\s*1\.55/);
   assert.match(css, /\.composer textarea\s*\{[^}]*font-size:\s*17px/);
@@ -63,4 +63,20 @@ test("agent names appear only when the visible author changes", () => {
   assert.match(app, /const showAuthor = !\["user", "system"\]\.includes\(message\.author_type\) && author !== previousAuthor;/);
   assert.match(css, /\.message:not\(\.show-author\) \.message-body header strong\s*\{\s*display:\s*none;/);
   assert.match(css, /\.message\.show-author \.message-body header strong/);
+});
+
+test("compact navigation only opens on demand in both conversation modes", () => {
+  assert.match(css, /@media \(min-width: 1024px\)\s*\{[\s\S]*?#mobilePeopleBtn, #chatHistoryBtn \{ display: none;/);
+  assert.match(css, /\.workspace-rail, \.sidebar-primary \{ display: none; \}/);
+  assert.match(html, /id="chatHistoryBtn"[^>]*aria-controls="chatModeSessions" aria-expanded="false"/);
+  assert.match(css, /\.chatmode-sessions \{ display: none; \}/);
+  assert.match(css, /#chatHistoryBtn\[aria-expanded="true"\]/);
+  assert.match(app, /if \(state\.mobileSidebarOpen\) setMobileSidebarOpen\(false\);\s*return openHostSession/);
+});
+
+test("the shell follows the keyboard above and below the drawer breakpoint", () => {
+  const sharedShell = css.match(/^\.shell\s*\{([^}]*)\}/m)?.[1] ?? "";
+  assert.match(sharedShell, /position: fixed/);
+  assert.match(sharedShell, /inset: var\(--vv-top, 0px\)/);
+  assert.match(sharedShell, /height: var\(--vvh, 100dvh\)/);
 });

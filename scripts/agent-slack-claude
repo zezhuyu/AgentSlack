@@ -1,0 +1,2 @@
+#!/bin/sh
+exec "/Applications/Agent Slack.app/Contents/Resources/backend/agent-slack-backend" --claude-terminal "$@"

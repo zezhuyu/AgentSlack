@@ -17,6 +17,7 @@ let settings = null;
 let tunnelClient = null;
 let tunnelStatus = { state: 'stopped', message: '' };
 let isQuitting = false;
+let shutdownComplete = false;
 const desktopSecret = crypto.randomBytes(32).toString('hex');
 
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
@@ -242,7 +243,7 @@ function claudeTunnelInfo() {
   const routePath = String(config.routePath || 'mcp').replace(/^\/+/, '');
   return {
     ...config,
-    tokenConfigured: Boolean(claudeTunnelToken()),
+    tokenConfigured: fs.existsSync(path.join(app.getPath('userData'), 'claude-tunnel-token.bin')),
     filesReady: fs.existsSync(path.join(claudeTunnelRoot(), 'data', 'ca.crt')) && fs.existsSync(path.join(claudeTunnelRoot(), 'docker-compose.yaml')),
     url: domain ? `https://${subdomain}.${domain}/${routePath}` : '',
     root: claudeTunnelRoot(),
@@ -403,7 +404,7 @@ function tunnelInfo() {
   return {
     ...config,
     serverUrl: tunnelServerUrl(),
-    runtimeKeyConfigured: Boolean(encryptedTunnelKey()),
+    runtimeKeyConfigured: fs.existsSync(path.join(app.getPath('userData'), 'mcp-tunnel-key.bin')),
     executableFound: Boolean(findTunnelClient()),
     executablePath: discovered || config.executablePath || '',
     status: tunnelStatus,
@@ -461,7 +462,7 @@ function installClaudeMcp() {
 }
 
 function startTunnelProcess() {
-  if (tunnelClient) return Promise.resolve(tunnelInfo());
+  if (isQuitting || tunnelClient) return Promise.resolve(tunnelInfo());
   const config = settings.mcpTunnel || {};
   if (!config.enabled) return Promise.resolve(tunnelInfo());
   if (!config.tunnelId) {
@@ -477,32 +478,38 @@ function startTunnelProcess() {
   const serverUrl = tunnelServerUrl();
   const launch = async () => {
     const executablePath = findTunnelClient() || await downloadTunnelClient();
+    if (isQuitting || tunnelClient) return tunnelInfo();
     tunnelStatus = { state: 'initializing', message: 'Configuring Secure MCP Tunnel…' };
     return new Promise((resolve) => {
-    execFile(executablePath, [
-      'init', '--force', '--profile', profile,
-      '--health-listen-addr', '127.0.0.1:0',
-      '--tunnel-id', config.tunnelId, '--mcp-server-url', serverUrl,
-    ], { env: { ...process.env, CONTROL_PLANE_API_KEY: runtimeKey } }, (error, _stdout, stderr) => {
-      if (error) {
-        tunnelStatus = { state: 'error', message: stderr || error.message };
-        return resolve(tunnelInfo());
-      }
-      tunnelStatus = { state: 'starting', message: 'Starting Secure MCP Tunnel…' };
-      const logPath = path.join(app.getPath('userData'), 'logs', 'tunnel.log');
-      const log = fs.openSync(logPath, 'a');
-      tunnelClient = spawn(executablePath, ['run', '--profile', profile], {
-        env: { ...process.env, CONTROL_PLANE_API_KEY: runtimeKey },
-        cwd: app.getPath('userData'),
-        stdio: ['ignore', log, log],
-      });
-      tunnelStatus = { state: 'running', message: `Tunnel ${config.tunnelId} is running.` };
-      tunnelClient.once('exit', (code) => {
+      const initializer = execFile(executablePath, [
+        'init', '--force', '--profile', profile,
+        '--health-listen-addr', '127.0.0.1:0',
+        '--tunnel-id', config.tunnelId, '--mcp-server-url', serverUrl,
+      ], { env: { ...process.env, CONTROL_PLANE_API_KEY: runtimeKey } }, (error, _stdout, stderr) => {
+        if (tunnelClient !== initializer || isQuitting) return resolve(tunnelInfo());
         tunnelClient = null;
-        tunnelStatus = { state: code === 0 ? 'stopped' : 'error', message: code === 0 ? '' : `Tunnel exited with code ${code}.` };
+        if (error) {
+          tunnelStatus = { state: 'error', message: stderr || error.message };
+          return resolve(tunnelInfo());
+        }
+        tunnelStatus = { state: 'starting', message: 'Starting Secure MCP Tunnel…' };
+        const logPath = path.join(app.getPath('userData'), 'logs', 'tunnel.log');
+        const log = fs.openSync(logPath, 'a');
+        const client = spawn(executablePath, ['run', '--profile', profile], {
+          env: { ...process.env, CONTROL_PLANE_API_KEY: runtimeKey },
+          cwd: app.getPath('userData'),
+          stdio: ['ignore', log, log],
+        });
+        tunnelStatus = { state: 'running', message: `Tunnel ${config.tunnelId} is running.` };
+        tunnelClient = client;
+        client.once('exit', (code) => {
+          if (tunnelClient !== client) return;
+          tunnelClient = null;
+          tunnelStatus = { state: code === 0 ? 'stopped' : 'error', message: code === 0 ? '' : `Tunnel exited with code ${code}.` };
+        });
+        resolve(tunnelInfo());
       });
-      resolve(tunnelInfo());
-    });
+      tunnelClient = initializer;
     });
   };
   return launch().catch((error) => {
@@ -511,16 +518,12 @@ function startTunnelProcess() {
   });
 }
 
-function stopTunnelProcess() {
-  if (!tunnelClient) {
-    tunnelStatus = { state: 'stopped', message: '' };
-    return Promise.resolve(tunnelInfo());
-  }
+async function stopTunnelProcess() {
   const child = tunnelClient;
   tunnelClient = null;
-  child.kill('SIGTERM');
+  await stopChild(child);
   tunnelStatus = { state: 'stopped', message: '' };
-  return Promise.resolve(tunnelInfo());
+  return tunnelInfo();
 }
 
 function bindHost() {
@@ -579,6 +582,7 @@ function waitForHealth(port, attempts = 80) {
 }
 
 async function startBackend() {
+  if (isQuitting) return null;
   const port = configuredPort();
   const launch = backendLaunch();
   const dataRoot = path.join(app.getPath('userData'), 'data');
@@ -604,6 +608,8 @@ async function startBackend() {
     '--data-root', dataRoot,
   ], {
     cwd: launch.cwd,
+    // Give the frozen launcher and its Python worker a private process group.
+    detached: process.platform === 'darwin',
     env: {
       ...process.env,
       PATH: pathValue,
@@ -618,17 +624,26 @@ async function startBackend() {
   });
   backend.once('exit', () => { backend = null; });
   await waitForHealth(port);
+  if (isQuitting) return null;
   backendPort = port;
   if (settings.mcpTunnel?.enabled) startTunnelProcess();
   refreshTrayMenu();
   return port;
 }
 
-function stopBackend() {
+function stopChild(child, group = false) {
+  if (!child || !child.pid || child.exitCode != null || child.signalCode != null) return Promise.resolve();
   return new Promise((resolve) => {
-    if (!backend) return resolve();
-    const child = backend;
-    const timeout = setTimeout(() => child.kill('SIGKILL'), 3000);
+    const timeout = setTimeout(() => {
+      // The PyInstaller launcher normally forwards SIGTERM to its worker.
+      if (group && process.platform === 'darwin' && child.pid) {
+        try { process.kill(-child.pid, 'SIGKILL'); } catch (error) {
+          if (error.code !== 'ESRCH') console.error(error);
+        }
+      } else {
+        child.kill('SIGKILL');
+      }
+    }, 3000);
     child.once('exit', () => {
       clearTimeout(timeout);
       resolve();
@@ -637,20 +652,29 @@ function stopBackend() {
   });
 }
 
+function stopBackend() {
+  return stopChild(backend, true);
+}
+
 async function restartBackend() {
   await stopBackend();
   backendPort = null;
   const port = await startBackend();
-  if (mainWindow) mainWindow.loadURL(`http://127.0.0.1:${port}`);
+  if (!isQuitting && mainWindow) mainWindow.loadURL(`http://127.0.0.1:${port}`);
 }
 
 function configureMicrophoneAccess() {
   const defaultSession = session.defaultSession;
-  defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
-    callback(permission === 'media');
+  const isLocalAudio = (contents, permission, details) =>
+    permission === 'media' && Boolean(backendPort) && contents === mainWindow?.webContents &&
+    contents?.getURL().startsWith(`http://127.0.0.1:${backendPort}/`) &&
+    !details?.mediaTypes?.includes('video') && details?.mediaType !== 'video';
+  defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {
+    callback(isLocalAudio(contents, permission, details));
   });
-  defaultSession.setPermissionCheckHandler((webContents, permission) => permission === 'media');
-  if (process.platform === 'darwin' && systemPreferences.askForMediaAccess) {
+  defaultSession.setPermissionCheckHandler((contents, permission, origin, details) =>
+    isLocalAudio(contents, permission, details));
+  if (process.platform === 'darwin' && systemPreferences.getMediaAccessStatus('microphone') === 'not-determined') {
     systemPreferences.askForMediaAccess('microphone').catch(() => {});
   }
 }
@@ -679,9 +703,6 @@ function createWindow(port) {
   mainWindow.webContents.on('will-navigate', (event, url) => {
     if (!url.startsWith(`http://127.0.0.1:${port}`)) event.preventDefault();
   });
-  mainWindow.on('close', () => {
-    if (!isQuitting && process.platform === 'darwin') app.dock.hide();
-  });
   mainWindow.on('closed', () => { mainWindow = null; });
 }
 
@@ -695,6 +716,7 @@ function configureDesktopRequestHeaders() {
 }
 
 function showWindow() {
+  if (isQuitting) return;
   if (process.platform === 'darwin') app.dock.show();
   if (!mainWindow && backendPort) createWindow(backendPort);
   if (mainWindow) {
@@ -704,7 +726,6 @@ function showWindow() {
 }
 
 function quitEntirely() {
-  isQuitting = true;
   app.quit();
 }
 
@@ -891,12 +912,14 @@ ipcMain.handle('agent-slack:start-claude-tunnel', () => startClaudeTunnel());
 ipcMain.handle('agent-slack:stop-claude-tunnel', () => stopClaudeTunnel());
 
 app.whenReady().then(async () => {
+  if (!hasSingleInstanceLock || isQuitting) return;
   try {
     settings = loadSettings();
     if (settings.launchAtLogin) app.setLoginItemSettings({ openAtLogin: true });
     configureMicrophoneAccess();
     configureDesktopRequestHeaders();
     const port = await startBackend();
+    if (isQuitting) return;
     if (settings.claudeTunnel?.enabled) startClaudeTunnel().catch((error) => {
       console.error(`Claude MCP tunnel: ${error.message}`);
     });
@@ -907,6 +930,7 @@ app.whenReady().then(async () => {
     if (openedAtLogin) app.dock.hide();
     else createWindow(port);
   } catch (error) {
+    if (isQuitting) return;
     dialog.showErrorBox('Agent Slack could not start', error.message);
     app.quit();
   }
@@ -920,15 +944,16 @@ app.on('second-instance', () => {
   showWindow();
 });
 
-app.on('window-all-closed', () => {
-  // Closing the UI must not stop the background API server. The tray or a
-  // second app launch can create a new window; only explicit quit stops it.
-  if (process.platform === 'darwin') app.dock.hide();
-});
+app.on('window-all-closed', quitEntirely);
 
-app.on('before-quit', () => {
+app.on('before-quit', (event) => {
+  if (shutdownComplete) return;
+  event.preventDefault();
+  if (isQuitting) return;
   isQuitting = true;
-  if (tunnelClient) tunnelClient.kill('SIGTERM');
-  if (backend) backend.kill('SIGTERM');
   backendPort = null;
+  Promise.all([stopBackend(), stopChild(tunnelClient)]).finally(() => {
+    shutdownComplete = true;
+    app.quit();
+  });
 });

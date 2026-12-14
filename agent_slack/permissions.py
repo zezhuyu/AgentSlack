@@ -71,6 +71,14 @@ class PermissionStore:
             return {}
         return {str(k)[:1000]: str(v)[:4096] for k, v in list(answers.items())[:20] if str(v).strip()}
 
+    def cancel(self, rid: str) -> None:
+        """The hook process went away (the prompt was answered in the terminal or the agent moved on)."""
+        with self.lock:
+            record = self.records.get(rid)
+            if record and record["status"] == "pending":
+                record.update(status="expired", resolved_at=time.time())
+                self.events[rid].set()
+
     def decide(self, rid: str, decision: str, reason: str = "", answers: Any = None) -> tuple[int, dict]:
         with self.lock:
             self._prune(time.time())

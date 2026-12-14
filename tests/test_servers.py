@@ -168,3 +168,18 @@ def test_multi_agent_project_honors_selected_cli_provider(tmp_path: Path, monkey
 
     assert server["runner"] == "claude"
     assert manager.active_app().orchestrator.backend == "claude"
+
+
+def test_http_server_can_queue_parallel_page_loads():
+    import socket
+    from agent_slack.server import AgentSlackHTTPServer, _Handler
+
+    # Hold off accepting until all the page assets and startup reads have connected.
+    connections = []
+    with AgentSlackHTTPServer(("127.0.0.1", 0), _Handler) as server:
+        try:
+            for _ in range(24):
+                connections.append(socket.create_connection(server.server_address, timeout=1))
+        finally:
+            for connection in connections:
+                connection.close()

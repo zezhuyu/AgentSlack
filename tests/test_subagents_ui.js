@@ -43,7 +43,7 @@ test("agent cards expand while running and collapse after completion", () => {
   context.renderHostSubagents({ session_id: "p", subagents: [{ id: "c", nickname: "Scout", role: "explore", status: "running", task: "find code", current_step: "Searching" }] });
   assert.equal(messages.children[0].open, true);
   assert.match(messages.innerText, /Scout · explore/);
-  assert.match(messages.innerText, /Searching/);
+  assert.doesNotMatch(messages.innerText, /Searching/);
   context.renderHostSubagents({ session_id: "p", subagents: [{ id: "c", nickname: "Scout", role: "explore", status: "done", task: "find code", result_preview: "<img onerror=bad>" }] });
   assert.equal(messages.children[1].open, false);
   assert.match(messages.children[1].innerText, /<img onerror=bad>/);

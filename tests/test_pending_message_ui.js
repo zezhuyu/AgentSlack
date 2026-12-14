@@ -88,11 +88,11 @@ test('repeating an identical prompt is not confused with the one already in the 
   assert.equal(messages.children.length, 0);
 });
 
-test('project-chat message is shown before the network round trip and only restored when not saved', () => {
-  const send = extractFunction('sendMessage');
-  assert.ok(send.indexOf('appendPendingUserRow(body, attachmentNote)') < send.indexOf('uploadAttachment'), 'bubble before uploads/POST');
-  assert.ok(send.indexOf('appendPendingUserRow(body, attachmentNote)') < send.indexOf('/messages`'), 'bubble before the POST');
-  assert.match(send, /let stored = false;[\s\S]*stored = true;[\s\S]*if \(!stored\) \{[\s\S]*pendingRow\.remove\(\);[\s\S]*\$\("messageInput"\)\.value = body/);
+test('project-chat message is shown before the network round trip and retained for retry when not saved', () => {
+  const send = extractFunction('sendMessage') + extractFunction('drainProjectQueue');
+  assert.ok(send.indexOf('appendPendingUserRow(body, attachmentNote, { queued })') < send.indexOf('uploadAttachment'), 'bubble before uploads/POST');
+  assert.ok(send.indexOf('appendPendingUserRow(body, attachmentNote, { queued })') < send.indexOf('/messages`'), 'bubble before the POST');
+  assert.match(send, /let stored = false;[\s\S]*stored = true;[\s\S]*if \(!stored\) \{[\s\S]*item\.failed = true;[\s\S]*showProjectRetry\(item\)/);
   const resume = extractFunction('resumeHostSessionInBackground');
   assert.doesNotMatch(resume, /state\.hostPendingPrompts\.delete\(sessionId\)/);
   assert.match(resume, /\.failed = true/);
@@ -161,7 +161,7 @@ test('failed and cancelled prompts stay visible, offer retry, and restore compos
   assert.match(messages.children[0].className, /failed/);
   assert.equal(messages.children[0].time.textContent, 'failed · kept here');
   assert.equal(messages.children[0].children.at(-1).textContent, 'Retry');
-  assert.match(app, /if \(body\) \$\("messageInput"\)\.value = body/);
+  assert.match(app, /if \(body && !\$\("messageInput"\).value\) \$\("messageInput"\)\.value = body/);
   assert.match(app, /item\.cancelled = Boolean\(error\.cancelled\)/);
 });
 
@@ -193,7 +193,7 @@ test('resume status transfers the request before completion and renders its part
   assert.equal(context.state.hostPendingPrompts.has('source'), false);
   assert.deepEqual(context.partial, ['request-1', 'partial answer']);
   assert.equal(context.opened, 'fork');
-  assert.match(calls[0], /after=-1$/);
+  assert.match(calls[0], /after=-1&request_id=request-1$/);
 });
 
 test('periodic host detail refresh is gated by summary changes and cached detail opens first', () => {
@@ -202,4 +202,46 @@ test('periodic host detail refresh is gated by summary changes and cached detail
   const refresh = extractFunction('loadAllSessions');
   assert.match(refresh, /state\.currentChatUpdatedAt !== \(activeSession\.updated_at \|\| null\)/);
   assert.match(refresh, /activeSession\.size_bytes !== undefined/);
+});
+
+test('an in-flight send survives a transcript that temporarily loses the user turn', () => {
+  const { context, messages } = harness();
+  context.appendHostSessionPrompt('s1', 'continue');
+  context.state.hostResumes.set('s1', true);
+  messages.children.length = 0;
+  context.renderHostPendingPrompts('s1', [user('continue')]);
+  assert.equal(messages.children.length, 0);
+  context.renderHostPendingPrompts('s1', []);
+  assert.equal(messages.children.length, 1);
+  context.state.hostPendingPrompts.get('s1')[0].completed = true;
+  context.renderHostPendingPrompts('s1', [user('continue')]);
+  assert.equal(context.state.hostPendingPrompts.has('s1'), false);
+});
+
+test('a repeated follow-up keeps one queued bubble when the first prompt is already visible', () => {
+  const { context, messages } = harness();
+  context.appendHostSessionPrompt('s1', 'continue');
+  context.state.hostSessionMessages.set('s1', [user('continue')]);
+  context.appendHostSessionPrompt('s1', 'continue', true);
+  assert.equal(messages.children.at(-1).querySelector('time').textContent, 'Queued');
+  assert.equal(context.state.hostPendingPrompts.get('s1')[1].baseline, 1);
+  context.renderHostPendingPrompts('s1', [user('continue'), user('continue')]);
+  assert.equal(context.state.hostPendingPrompts.has('s1'), false);
+});
+
+test('a busy legacy server cannot accept a later follow-up ahead of the local queue', async () => {
+  const items = ['a', 'b'].map(request_id => ({ request_id, queued: true }));
+  const posted = [];
+  const state = { hostPosts: new Map(), hostPendingPrompts: new Map([['s', items]]) };
+  const context = { state, saveHostPendingPrompts() {}, followQueuedHostTurn() {},
+    api: async (_, options) => {
+      posted.push(JSON.parse(options.body).request_id);
+      throw Object.assign(new Error('already running'), {status: 400});
+    } };
+  vm.runInNewContext(extractFunction('enqueueHostTurn'), context);
+  context.enqueueHostTurn('s', 'a', 'first');
+  context.enqueueHostTurn('s', 'b', 'second');
+  await state.hostPosts.get('s');
+  assert.deepEqual(posted, ['a']);
+  assert.ok(items.every(item => item.queued && !item.failed));
 });

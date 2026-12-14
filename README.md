@@ -58,11 +58,17 @@ network, open `http://<this-computer-lan-ip>:9000` (find the computer's LAN IP
 in its network settings). Command-line `--host` and `--port` options take
 precedence over the environment variables.
 
-The web UI and API require the password configured on first launch in the
-macOS app. Browser sessions use an HTTP-only cookie; each iOS installation gets
-its own revocable device token. macOS app traffic uses a private local desktop
-credential and remains signed in. Keep LAN access on trusted networks and use
-a VPN or authenticated tunnel for remote access.
+The macOS app authenticates with a private launch credential. You can use it
+without setting a password. To enable browser or iOS sign-in, set a web
+password in Server Settings on the Mac. Choose **Trust this device for 90 days**
+on personal browsers to stay signed in across backend restarts. The Home
+Screen app selects this by default. Sign out on shared devices. Password
+changes and **Sign out all browsers and iOS devices** revoke remote sign-ins.
+Use HTTPS and a trusted network or authenticated tunnel for remote access.
+
+Local macOS builds use an Apple Development signing identity. Keep the same
+team and bundle identifier across updates to preserve macOS privacy decisions.
+macOS controls the microphone, folder access and Keychain consent prompts.
 
 ## Push notifications
 
@@ -143,6 +149,47 @@ then attach the route URL shown by Agent Slack (for example
 is separate from OpenAI's tunnel client; a local stdio server cannot be used by
 Claude's remote API directly.
 
+### Starting native sessions
+
+In the sidebar choose **New session**. Enter a unique folder name or an
+absolute path, choose Codex or Claude Code, and send the first message.
+Directory suggestions include registered projects and folders with existing
+native sessions. Start typing an absolute path to browse other local folders.
+In a native session, choose a model beside Send for the next message.
+Each queued message keeps its selection. **Session default** leaves the
+model flag unset, so the CLI can inherit its previous selection.
+
+### Remote native host sessions
+
+The ChatGPT/OpenAI MCP tunnel can optionally expose native Claude Code and
+Codex sessions. This is off by default. In the macOS app's **Server Settings**,
+enable **Allow ChatGPT tunnel to list, read, and resume native host sessions**
+to publish the bounded host-session tools. The switch is enforced by the
+backend; `AGENT_SLACK_REMOTE_HOST_SESSIONS=0` forces it off. When enabled, the
+tools list active sessions by default with optional project and text filters,
+cap history and message sizes, include pending questions and queued messages,
+reject subagent and ambiguous-session resumes, and limit sends to ten per
+minute. Sends can optionally wait up to 50 seconds for a reply; otherwise,
+poll the returned request ID with the status tool. A forked resume returns its
+new session ID. The tools record list/read/send/status/cancel calls in
+`host-remote-audit.jsonl` under the Agent Slack data directory. Audit records
+store the message SHA-256 digest and character length without plaintext. Common
+credential-shaped strings are also filtered from remote text; this is a
+best-effort filter, not a guarantee. Keep the MCP tunnel restricted to
+your own ChatGPT account and disable this setting when remote access is not
+needed.
+
+After enabling remote sessions and refreshing the ChatGPT connector, use
+`get_host_session_options` with a partial folder name to look up known
+directories and provider model IDs. Use `start_host_session` with a returned
+directory token or unique name, `provider` (`codex` or `claude`), optional
+`model`, and `message`. The remote tool only accepts known directories.
+Poll `get_host_session_resume_status` with the launch response’s
+`poll_session_id` as `session_id` and its `request_id`. After completion,
+use the returned native `session_id` with `send_host_session_message`.
+Pass `model` on each turn where you want an override. Set `queue_if_busy`
+to true to enqueue a follow-up and poll with its own request ID.
+
 For Slack Socket Mode, create a Slack app with Socket Mode enabled, subscribe
 to `app_mention`, grant `app_mentions:read`, `chat:write`, `files:write`, and
 the channel history/read scopes required by the workspace. Set
@@ -157,7 +204,7 @@ Set the target channel ID in that project’s `.agent-slack.json` under
 
 The Electron shell packages a universal2 frozen backend and static UI into an installable `Agent Slack.app`. Installed apps do not require system Python. They use the locally authenticated Codex or Claude Code CLI; credentials are never bundled and no model API is called.
 
-Local builds are ad-hoc signed so the complete bundle can be verified reproducibly on both architectures. The generated DMGs are not Apple-notarized; public distribution requires a Developer ID certificate and notarization credentials.
+Local builds require a valid Apple Development identity in Keychain. Public distribution requires a Developer ID certificate and notarization credentials.
 
 ```bash
 cd subsystems/agent_slack/macos
@@ -180,15 +227,11 @@ node --test subsystems/agent_slack/tests/test_markdown_renderer.js
 
 The desktop app uses a native folder chooser when adding a server. Runtime state is stored under `~/Library/Application Support/Agent Slack/data`, outside the read-only app bundle and outside connected agent-system folders.
 
-Closing the desktop window destroys that window while the Agent Slack backend
-continues to run from the menu bar, keeps the HTTP API available, and removes
-the app from the Dock. Closing the last window never quits the background
-service. Login-item
-launches also start directly in this background state. Use the transparent-logo
-menu-bar icon to create a new window, copy the API URL, allow trusted LAN access,
-enable **Launch at Login**, or choose **Quit Agent Slack Entirely**. While the
-window is open, `Cmd+Q`, the application menu, and the Dock menu all expose the
-same full quit action. The
+Closing the last desktop window or pressing `Cmd+Q` quits Agent Slack and
+stops its backend and Secure MCP Tunnel. This disconnects mobile and remote
+clients. To keep them connected, minimize the window or hide the app with
+`Cmd+H`. **Launch at Login** starts the app in the menu bar without opening
+a window. Use the menu-bar icon to open a window or quit the app. The
 desktop API uses `0.0.0.0:8899` by default; `AGENT_SLACK_IP` and
 `AGENT_SLACK_PORT` override those values globally. `AGENT_SLACK_HOST` remains a
 backward-compatible alias for `AGENT_SLACK_IP`.
@@ -401,3 +444,35 @@ For the full integration contract, see [REQUIREMENTS.md](./REQUIREMENTS.md).
 - group chat orchestration is sequential, not concurrent
 - memory summarization remains heuristic
 - agent discovery is markdown-definition based; if a project stores agents in a different format, add a discovery adapter in this subfolder
+
+### Share a Codex thread with a terminal
+
+Run `codex app-server daemon start` and open the thread with
+`codex resume --remote unix:// SESSION_ID`. For a new thread, use
+`codex --remote unix://`. Agent Slack detects the local Codex control socket
+and uses the same server for subsequent turns. Both clients must use the
+same Codex home. Let the current turn finish before sending from the other client.
+
+A terminal opened in standalone mode must exit and rejoin the shared server
+once. With no socket Agent Slack uses ordinary CLI resume. Agent Slack never forks to resolve an ownership conflict. After Claude rejects
+a local send before starting a turn, Agent Slack checks the full session ID.
+If the unique background owner reports both done and idle, Agent Slack stops
+that owner and retries once on the original session. Busy, blocked, ambiguous
+and remote MCP sessions require manual review.
+
+### Share an interactive Claude Code terminal
+
+Start a new session with `agent-slack-claude` or reopen an idle conversation
+with `agent-slack-claude SESSION_UUID`. The launcher in
+`scripts/agent-slack-claude` uses the installed Mac app. It enables only the
+local `agent_slack_live` development channel for that invocation. Review
+Claude's project and channel trust prompts. A supported Claude Code account
+with channels enabled is required. Start a conversation in the terminal so
+Agent Slack can discover its transcript. Use a separate launcher invocation
+per session and avoid switching threads inside that terminal.
+
+Agent Slack forwards messages over a private per-user Unix socket. Replies
+are read from the original transcript. Tool approvals stay in the terminal.
+Stopping the wait in Agent Slack does not interrupt the shared Claude process.
+If delivery is uncertain, check the terminal before resending. Ordinary
+`claude` sessions cannot retroactively enable the channel.

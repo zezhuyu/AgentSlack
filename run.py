@@ -28,7 +28,14 @@ def main() -> None:
         default=int(os.getenv("AGENT_SLACK_PORT", "8899")),
         help="Bind port (default: AGENT_SLACK_PORT or 8899)",
     )
+    parser.add_argument("--claude-terminal", nargs="?", const="", metavar="SESSION_ID")
+    parser.add_argument("--claude-channel", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.claude_channel or args.claude_terminal is not None:
+        from agent_slack import claude_channel
+        if args.claude_channel:
+            return claude_channel.serve(args.claude_channel)
+        return claude_channel.launch(args.claude_terminal)
     data_root = Path(args.data_root).expanduser().resolve() if args.data_root else None
     app_root = Path(args.app_root).expanduser().resolve() if args.app_root else Path(
         getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)

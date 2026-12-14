@@ -36,3 +36,10 @@ ios/**/*.xcuserstate
 ios/**/*.xccheckout
 ios/**/*.xcscmblueprint
 ios/**/*.moved-aside
+.claude/settings.local.json
+.codex/hooks.json
+.engram/
+
+# iOS 27 sidecar frontend
+web-ios27/node_modules/
+static-ios27/

@@ -9,7 +9,8 @@
     mode: "agent",
     sessions: [],
     currentSessionId: null,
-    currentResponseId: null,
+    turns: new Map(),
+    creating: null,
     streamingText: "",
     pendingAttachments: [], // { kind: "upload"|"path", value, filename, size, contentType }
     voice: { ws: null, stream: null, recorder: null, audioContext: null, analyser: null, monitorFrame: null, speaking: false, silenceSince: 0, active: false },
@@ -126,7 +127,8 @@
   async function loadIndexStatus() {
     try {
       const status = await deps.api("/api/v1/chat/index/status");
-      $("chatIndexStatus").textContent = `Index: ${status.status || "not_indexed"}`;
+      const label = status.status || "not_indexed";
+      $("chatIndexStatus").textContent = label === "not_indexed" ? "No index" : `Index: ${label.replaceAll("_", " ")}`;
     } catch (_error) {
       $("chatIndexStatus").textContent = "";
     }
@@ -152,7 +154,7 @@
     const session = await deps.api("/api/v1/chat/sessions", { method: "POST", body: JSON.stringify({}) });
     state.sessions.unshift(session);
     renderSessionList();
-    selectSession(session.id);
+    await selectSession(session.id);
   }
 
   function renderSessionList() {
@@ -171,7 +173,14 @@
   async function selectSession(sessionId) {
     state.currentSessionId = sessionId;
     renderSessionList();
+    const turns = state.turns.get(sessionId);
+    $("chatCancelBtn").hidden = !turns;
+    if (turns) {
+      $("chatModeMessages").replaceChildren(...turns.rows);
+      return;
+    }
     const session = await deps.api(`/api/v1/chat/sessions/${sessionId}`);
+    if (state.currentSessionId !== sessionId || state.turns.has(sessionId)) return;
     renderMessages(session.messages || []);
   }
 
@@ -234,7 +243,12 @@
       await attachPath(pathCommand);
       return;
     }
-    if (!state.currentSessionId) await createSession();
+    if (!state.currentSessionId) {
+      state.creating ||= createSession().finally(() => { state.creating = null; });
+      await state.creating;
+      if (input.value.trim() !== text) return;
+    }
+    const sessionId = state.currentSessionId;
     input.value = "";
     const attachmentSpecs = pendingAttachmentSpecs();
     appendMessageRow("user", text, null, state.pendingAttachments.map((attachment) => ({
@@ -242,21 +256,38 @@
       size: attachment.size || 0, url: attachment.kind === "path" ? `/api/v1/files?path=${encodeURIComponent(attachment.value)}` : `/api/uploads/${attachment.value}`,
     })));
     clearPendingAttachments();
-    await streamTurn(text, "text", attachmentSpecs);
-  }
-
-  async function streamTurn(text, modality, attachments) {
     const assistantRow = appendMessageRow("assistant", "", null);
-    const contentEl = assistantRow.querySelector(".message-content");
-    let assistantText = "";
+    const turns = state.turns.get(sessionId) || { pending: [] };
+    turns.rows = Array.from($("chatModeMessages").children);
+    turns.pending.push({ text, attachments: attachmentSpecs, assistantRow, serverId: deps.serverId?.() });
+    if (state.turns.has(sessionId)) {
+      assistantRow.querySelector(".message-content").textContent = "Queued";
+      return;
+    }
+    state.turns.set(sessionId, turns);
     $("chatCancelBtn").hidden = false;
     try {
-      await deps.streamApi(`/api/v1/chat/sessions/${state.currentSessionId}/messages`, { text, modality, attachments: attachments || [] }, (event) => {
-        if (event.type === "response_started") state.currentResponseId = event.response_id;
+      while (turns.pending.length) {
+        turns.responseId = null;
+        await streamTurn(sessionId, turns, turns.pending.shift());
+      }
+    } finally {
+      state.turns.delete(sessionId);
+      if (sessionId === state.currentSessionId) $("chatCancelBtn").hidden = true;
+    }
+  }
+
+  async function streamTurn(sessionId, turns, { text, attachments, assistantRow, serverId }) {
+    const contentEl = assistantRow.querySelector(".message-content");
+    let assistantText = "";
+    contentEl.textContent = "";
+    try {
+      await deps.streamApi(`/api/v1/chat/sessions/${sessionId}/messages`, { text, modality: "text", attachments }, (event) => {
+        if (event.type === "response_started") turns.responseId = event.response_id;
         if (event.type === "assistant_text_delta") {
           assistantText += event.text;
           contentEl.innerHTML = deps.renderMarkdown(assistantText);
-          $("chatModeMessages").scrollTop = $("chatModeMessages").scrollHeight;
+          if (sessionId === state.currentSessionId) $("chatModeMessages").scrollTop = $("chatModeMessages").scrollHeight;
         }
         if (event.type === "assistant_completed" && event.sources && event.sources.length) {
           const list = document.createElement("div");
@@ -272,20 +303,19 @@
         if (event.type === "error") {
           contentEl.innerHTML = deps.renderMarkdown(`_Chat error: ${event.message || "unknown error"}_`);
         }
-      });
+      }, serverId ? { "X-Agent-Slack-Server": serverId } : {});
     } catch (error) {
       contentEl.innerHTML = deps.renderMarkdown(`_Chat error: ${error.message}_`);
-    } finally {
-      $("chatCancelBtn").hidden = true;
-      state.currentResponseId = null;
+
     }
   }
 
   function cancelResponse() {
-    if (!state.currentResponseId || !state.currentSessionId) return;
+    const responseId = state.turns.get(state.currentSessionId)?.responseId;
+    if (!responseId) return;
     void deps.api(`/api/v1/chat/sessions/${state.currentSessionId}/cancel`, {
       method: "POST",
-      body: JSON.stringify({ response_id: state.currentResponseId }),
+      body: JSON.stringify({ response_id: responseId }),
     });
   }
 
@@ -330,7 +360,7 @@
       state.voice.audioContext.createMediaStreamSource(state.voice.stream).connect(state.voice.analyser);
       state.voice.active = true;
       state.voice.speaking = false;
-      $("chatVoiceBtn").textContent = "⏹";
+      $("chatVoiceBtn").setAttribute("aria-pressed", "true");
       setChatVoiceStatus("Listening — speak naturally", true, "listening");
       monitorVoiceLevel();
     } catch (error) {
@@ -427,7 +457,7 @@
       // Already closed.
     }
     state.voice.ws = null;
-    $("chatVoiceBtn").textContent = "🎤";
+    $("chatVoiceBtn").setAttribute("aria-pressed", "false");
     setChatVoiceStatus("", false, null);
     if (state.currentSessionId) void selectSession(state.currentSessionId);
   }

@@ -11,6 +11,9 @@ from threading import RLock
 from typing import Any
 
 
+REMEMBER_SECONDS = 90 * 86400
+
+
 class AuthStore:
     """Password and per-install device credentials for the web/mobile API."""
 
@@ -27,6 +30,7 @@ class AuthStore:
         if not self.data.get("setup_token") and not self.data.get("password_hash"):
             self.data["setup_token"] = secrets.token_urlsafe(32)
         self.sessions: dict[str, float] = {}
+        self._prune_browsers()
         self._save()
 
     def _save(self) -> None:
@@ -70,13 +74,32 @@ class AuthStore:
         except (ValueError, TypeError):
             return False
 
-    def login(self, password: str, device_name: str | None = None) -> tuple[str, bool]:
+    def _prune_browsers(self) -> None:
+        now = time.time()
+        self.data["browsers"] = {key: expiry for key, expiry in self.data.get("browsers", {}).items()
+                                 if isinstance(expiry, (float, int)) and expiry > now}
+
+    def logout(self, cookie: str | None) -> None:
+        if cookie:
+            with self.lock:
+                key = hashlib.sha256(cookie.encode()).hexdigest()
+                self.sessions.pop(key, None)
+                if self.data["browsers"].pop(key, None) is not None:
+                    self._save()
+
+    def login(self, password: str, device_name: str | None = None, *, remember: bool = False) -> tuple[str, bool]:
         with self.lock:
             if not self.data.get("password_hash") or not self._verify_password(password):
                 raise PermissionError("Incorrect password")
             if device_name is None:
                 token = secrets.token_urlsafe(32)
-                self.sessions[token] = time.time() + 60 * 60 * 24 * 14
+                key = hashlib.sha256(token.encode()).hexdigest()
+                if remember:
+                    self._prune_browsers()
+                    self.data["browsers"][key] = time.time() + REMEMBER_SECONDS
+                    self._save()
+                else:
+                    self.sessions[key] = time.time() + 14 * 86400
                 return token, False
             token = secrets.token_urlsafe(32)
             devices = self.data.setdefault("devices", {})
@@ -98,10 +121,12 @@ class AuthStore:
             key = hashlib.sha256(bearer.encode()).hexdigest()
             return key in self.data.get("devices", {})
         if cookie:
-            expiry = self.sessions.get(cookie, 0)
-            if expiry > time.time():
-                return True
-            self.sessions.pop(cookie, None)
+            key = hashlib.sha256(cookie.encode()).hexdigest()
+            with self.lock:
+                expiry = self.sessions.get(key, self.data["browsers"].get(key, 0))
+                if expiry > time.time():
+                    return True
+                self.sessions.pop(key, None)
         return False
 
     def change_password(self, current: str, password: str) -> None:
@@ -111,11 +136,17 @@ class AuthStore:
             if len(password) < 10:
                 raise ValueError("Password must be at least 10 characters")
             self.data["password_hash"] = self._password_hash(password)
+            self.sessions.clear()
+            self.data["browsers"].clear()
+            self.data["devices"] = {}
             self._save()
 
     def revoke_devices(self) -> int:
         with self.lock:
-            count = len(self.data.get("devices", {}))
+            self._prune_browsers()
+            count = len(self.data.get("devices", {})) + len(self.data["browsers"]) + len(self.sessions)
+            self.sessions.clear()
+            self.data["browsers"].clear()
             self.data["devices"] = {}
             self._save()
             return count

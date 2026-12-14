@@ -110,3 +110,11 @@ def test_question_requires_answer_and_returns_answers():
     assert store.decide(record["request_id"], "allow")[0] == 400
     assert store.decide(record["request_id"], "allow", answers={"Pick?": "A"})[0] == 200
     assert store.wait(record["request_id"], 0) == {"decision": "allow", "reason": "", "answers": {"Pick?": "A"}}
+
+
+def test_cancel_expires_pending_request_when_hook_disappears():
+    store = PermissionStore()
+    record = store.create({"tool_name": "Bash", "tool_input": {"command": "ls"}}, "claude")
+    store.cancel(record["request_id"])
+    assert store.list()[0]["status"] == "expired"
+    assert store.decide(record["request_id"], "allow")[0] == 409

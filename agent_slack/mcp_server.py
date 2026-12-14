@@ -16,12 +16,109 @@ import os
 import tempfile
 import threading
 import uuid
+import time
+from collections import deque
 from pathlib import Path
 from typing import Any, Callable
 
 from .servers import AgentServerManager
 from .titles import short_title
 from .storage import utc_now
+
+_HOST_SENDS: deque[float] = deque()
+_HOST_SENDS_LOCK = threading.Lock()
+_HOST_AUDIT_LOCK = threading.Lock()
+_HOST_REMOTE_TOOLS = {"get_host_session_options", "start_host_session", "list_host_sessions", "get_host_session", "send_host_session_message",
+                      "get_host_session_resume_status", "cancel_host_session_resume"}
+
+
+def _reserve_host_send():
+    with _HOST_SENDS_LOCK:
+        now = time.monotonic()
+        while _HOST_SENDS and now - _HOST_SENDS[0] >= 60:
+            _HOST_SENDS.popleft()
+        if len(_HOST_SENDS) >= 10:
+            raise ValueError("Remote session send rate limit reached; try again later")
+        _HOST_SENDS.append(now)
+
+
+def _host_remote_path(manager: AgentServerManager) -> Path:
+    return Path(manager.data_root) / "host-remote.json"
+
+
+def _host_remote_enabled(manager: AgentServerManager) -> bool:
+    if os.environ.get("AGENT_SLACK_REMOTE_HOST_SESSIONS", "").strip() == "0":
+        return False
+    try:
+        value = json.loads(_host_remote_path(manager).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        value = {}
+    return isinstance(value, dict) and value.get("enabled") is True
+
+
+def _scrub_host_text(value: str) -> str:
+    """Remove common credential-shaped strings before remote text leaves the host."""
+    value = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}", "Bearer [redacted]", value)
+    value = re.sub(r"\b(?:sk-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{12,})\b", "[redacted credential]", value)
+    value = re.sub(r"(?i)\b(password|token|secret|api[_-]?key)\s*([:=])\s*([^\s,;]+)", r"\1\2[redacted]", value)
+    return value
+
+
+def get_host_remote_setting(manager: AgentServerManager) -> dict[str, bool]:
+    forced_off = os.environ.get("AGENT_SLACK_REMOTE_HOST_SESSIONS", "").strip() == "0"
+    return {"enabled": _host_remote_enabled(manager), "forced_off": forced_off}
+
+
+def set_host_remote_setting(manager: AgentServerManager, enabled: bool) -> dict[str, bool]:
+    path = _host_remote_path(manager)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".host-remote-", dir=path.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump({"enabled": bool(enabled)}, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        os.chmod(path, 0o600)
+    finally:
+        try: os.unlink(temporary)
+        except FileNotFoundError: pass
+    return get_host_remote_setting(manager)
+
+
+def _audit_host_call(manager: AgentServerManager, tool: str, session_id: str = "", request_id: str = "",
+                     ok: bool = True, message: str = "") -> None:
+    path = Path(manager.data_root) / "host-remote-audit.jsonl"
+    record = {"ts": utc_now(), "tool": tool, "session_id": session_id[:256], "request_id": request_id[:128],
+              "ok": bool(ok), "body_sha256": sha256(message.encode("utf-8")).hexdigest() if message else "",
+              "body_length": len(message)}
+    encoded = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+    with _HOST_AUDIT_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists() and path.stat().st_size + len(encoded) > 1_000_000:
+            rotated = path.with_suffix(path.suffix + ".1")
+            try: rotated.unlink()
+            except FileNotFoundError: pass
+            os.replace(path, rotated)
+            os.chmod(rotated, 0o600)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try: os.write(fd, encoded)
+        finally: os.close(fd)
+        os.chmod(path, 0o600)
+
+
+def _safe_host_progress(progress: Any) -> list[dict[str, str]]:
+    if not isinstance(progress, list):
+        return []
+    safe = []
+    for step in progress[-40:]:
+        if not isinstance(step, dict):
+            continue
+        label = _scrub_host_text(re.sub(r"(?:/[^\s:]+)+", "[path]", str(step.get("label") or ""))[:160])
+        safe.append({"kind": str(step.get("kind") or "")[:32], "state": str(step.get("state") or "")[:32],
+                     "label": label})
+    return safe
 
 
 def _read_session_records(path: Path) -> dict[str, dict[str, Any]]:
@@ -57,8 +154,9 @@ class AgentSlackMCP:
     _session_locks: dict[str, threading.RLock] = {}
     _session_locks_guard = threading.Lock()
 
-    def __init__(self, manager: AgentServerManager):
+    def __init__(self, manager: AgentServerManager, enable_remote_host_sessions: bool = False):
         self.manager = manager
+        self.enable_remote_host_sessions = enable_remote_host_sessions
         self._call_context = threading.local()
 
     @staticmethod
@@ -320,6 +418,166 @@ class AgentSlackMCP:
         return self.create_session_task(workspace_key, agent_id, instruction, session_id,
                                         getattr(self._call_context, "meta", None), skill_name)
 
+    def remote_host_sessions_enabled(self) -> bool:
+        return self.enable_remote_host_sessions and _host_remote_enabled(self.manager)
+
+    def _remote_host_call(self, name: str, **arguments: Any) -> Any:
+        session_id = str(arguments.get("session_id") or "")
+        request_id = str(arguments.get("request_id") or "")
+        message = str(arguments.get("message") or "")
+        call_meta = getattr(self._call_context, "meta", {})
+        source = "chatgpt" if isinstance(call_meta, dict) and isinstance(call_meta.get("openai/session"), str) else "mcp"
+        ok = False
+        try:
+            if not self.remote_host_sessions_enabled():
+                raise PermissionError("Remote host sessions are disabled in Server Settings")
+            if len(request_id) > 128:
+                raise ValueError("request_id must be at most 128 characters")
+            if len(session_id) > 256:
+                raise ValueError("session_id must be at most 256 characters")
+            from . import host_sessions as hs
+            from . import session_options
+            model = str(arguments.get("model") or "")
+            if name == "get_host_session_options":
+                value = session_options.options(self.manager, str(arguments.get("query") or ""), remote=True)
+            elif name == "start_host_session":
+                if not message.strip() or len(message) > 8000:
+                    raise ValueError("message must contain 1 to 8000 characters")
+                _reserve_host_send()
+                value = session_options.start(self.manager, str(arguments.get("directory") or ""),
+                                              str(arguments.get("provider") or ""), model, message,
+                                              request_id, remote=True, source=source)
+                session_id = value["session_id"]
+                value["poll_session_id"] = session_id
+                request_id = value["request_id"]
+            elif name == "list_host_sessions":
+                scope = arguments.get("scope", "active")
+                if scope not in {"active", "all"}:
+                    raise ValueError("scope must be 'active' or 'all'")
+                limit = min(50, max(1, int(arguments.get("limit", 20))))
+                rows = hs.list_host_sessions()
+                if scope == "active":
+                    rows = [row for row in rows if row.get("status") == "Running" or row.get("resuming")]
+                project = str(arguments.get("project") or "").casefold()
+                query = str(arguments.get("query") or "").casefold()
+                if len(project) > 256 or len(query) > 256:
+                    raise ValueError("project and query must be at most 256 characters")
+                if project:
+                    rows = [row for row in rows if project in str(row.get("project_name") or "").casefold()]
+                if query:
+                    rows = [row for row in rows if query in " ".join(
+                        str(row.get(key) or "") for key in ("session_id", "title", "project_name", "preview")
+                    ).casefold()]
+                fields = ("session_id", "agent_type", "title", "project_name", "status", "updated_at",
+                          "preview", "resuming", "subagents_total", "subagents_running")
+                value = [{key: (_scrub_host_text(str(row.get(key) or "")[:160])
+                                if key in {"preview", "title", "project_name"} else row.get(key))
+                          for key in fields} for row in rows[:limit]]
+            elif name == "get_host_session":
+                limit = min(50, max(1, int(arguments.get("message_limit", 20))))
+                detail = hs.get_host_session(session_id)
+                if not detail:
+                    raise KeyError(f"Host session not found: {session_id}")
+                messages = [{"author_type": str(item.get("author_type") or "")[:32],
+                             "body": _scrub_host_text(str(item.get("body") or "")[-4000:])} for item in detail.get("messages", [])[-limit:]]
+                value = {key: detail.get(key) for key in ("session_id", "agent_type", "title", "project_name",
+                         "status", "updated_at", "preview", "subagents_total", "subagents_running",
+                         "resuming") if key in detail}
+                progress = _safe_host_progress(detail.get("progress"))
+                value["progress"] = progress
+                value["preview"] = _scrub_host_text(str(value.get("preview") or "")[:160])
+                for field in ("title", "project_name"):
+                    if field in value:
+                        value[field] = _scrub_host_text(str(value[field] or "")[:160])
+                value["current_step"] = next((step["label"] for step in reversed(progress)
+                                               if step["state"] == "running"), "")
+                awaiting = detail.get("awaiting")
+                if isinstance(awaiting, dict):
+                    options = awaiting.get("options")
+                    value["awaiting"] = {
+                        "id": str(awaiting.get("id") or "")[:128],
+                        "kind": str(awaiting.get("kind") or "")[:32],
+                        "text": _scrub_host_text(str(awaiting.get("text") or "")[:2000]),
+                        "options": [_scrub_host_text(str(option)[:300]) for option in options[:20]]
+                                    if isinstance(options, list) else [],
+                    }
+                else:
+                    value["awaiting"] = None
+                queued = detail.get("queued")
+                value["queued"] = [{"text": _scrub_host_text(str(item.get("content") or "")[:2000]),
+                                     "created_at": str(item.get("at") or "")[:64]}
+                                    for item in queued[:20] if isinstance(item, dict)] if isinstance(queued, list) else []
+                value["messages"] = messages
+                value["subagents"] = [{key: (_scrub_host_text(str(child.get(key) or "")[:160])
+                                             if key in {"preview", "name"} else child.get(key))
+                                        for key in ("id", "name", "status", "updated_at", "preview") if key in child}
+                                      for child in detail.get("subagents", [])[:50]]
+            elif name == "send_host_session_message":
+                if len(message) > 8000:
+                    raise ValueError("message must be at most 8000 characters")
+                if not message.strip():
+                    raise ValueError("message is required")
+                wait_seconds = min(50, max(0, float(arguments.get("wait_seconds", 0))))
+                if not session_id or not hs.get_host_session(session_id):
+                    raise KeyError(f"Host session not found: {session_id}")
+                if hs.is_subagent_session(session_id):
+                    raise ValueError("Cannot resume a subagent session")
+                candidates = []
+                child_paths = {str(path) for path, _, _ in hs._child_files()}
+                for path, backend in hs._session_files():
+                    summary = hs._summary(path, backend)
+                    if summary and summary.get("session_id") == session_id and str(path) not in child_paths:
+                        candidates.append((path, backend, summary))
+                if len(candidates) != 1:
+                    raise ValueError("Session transcript is ambiguous; remote resume is unavailable")
+                chosen = candidates[0][2]
+                if not chosen.get("available"):
+                    raise ValueError("Session project folder is unavailable")
+                queue = arguments.get("queue_if_busy") is True
+                current = hs.host_session_resume_status(session_id)
+                if current.get("status") == "running" and not queue and not (request_id and current.get("request_id") == request_id):
+                    raise RuntimeError(f"A resume is already running (request_id={current.get('request_id', '')})")
+                _reserve_host_send()
+                try:
+                    extra = {"model": model} if model else {}
+                    if queue:
+                        extra["queue_if_busy"] = True
+                        request_id = request_id or uuid.uuid4().hex
+                    result = hs.start_host_session_resume(session_id, message, request_id=request_id or None,
+                                                          source=source, **extra)
+                except ValueError as exc:
+                    current = hs.host_session_resume_status(session_id)
+                    if current.get("status") == "running":
+                        raise RuntimeError(f"A resume is already running (request_id={current.get('request_id', '')})") from exc
+                    raise
+                value = {"status": result.get("status"), "session_id": result.get("session_id"),
+                         "request_id": result.get("request_id")}
+                if wait_seconds:
+                    deadline = time.monotonic() + wait_seconds
+                    while value["status"] in ("running", "queued") and time.monotonic() < deadline:
+                        time.sleep(min(0.2, max(0, deadline - time.monotonic())))
+                        state = hs.host_session_resume_status(session_id, -1, request_id)
+                        value.update({key: state.get(key) for key in ("status", "session_id", "request_id") if key in state})
+                        for key, cap in (("reply", 8000), ("error", 500)):
+                            if key in state:
+                                value[key] = _scrub_host_text(str(state.get(key) or "")[-cap:])
+            elif name == "get_host_session_resume_status":
+                after = max(-1, int(arguments.get("after", -1)))
+                state = hs.host_session_resume_status(session_id, after, request_id)
+                events = [{"i": int(event.get("i", 0)), "type": str(event.get("type") or "")[:32],
+                           "text": _scrub_host_text(str(event.get("text") or "")[:1000])} for event in state.get("events", [])[:100]]
+                value = {"status": state.get("status", "unknown"), "session_id": state.get("session_id", session_id),
+                         "request_id": state.get("request_id", ""), "source": state.get("source", ""), "events": events, "model": state.get("model", ""),
+                         "partial_text": _scrub_host_text(str(state.get("partial_text") or "")[-8000:]),
+                         "reply": _scrub_host_text(str(state.get("reply") or "")[-8000:]), "error": _scrub_host_text(str(state.get("error") or "")[:500]),
+                         "next": state.get("next", 0), "stage": state.get("stage", "")}
+            else:
+                value = hs.cancel_host_session_resume(session_id)
+            ok = True
+            return value
+        finally:
+            _audit_host_call(self.manager, name, session_id, request_id, ok, message)
+
     TOOLS: dict[str, Callable[..., Any]] = {
         "get_project_status": get_project_status,
         "get_agent_status": get_agent_status,
@@ -340,12 +598,25 @@ class AgentSlackMCP:
         "download_task_artifact": download_task_artifact,
         "list_project_skills": list_project_skills,
         "run_project_skill": run_project_skill,
+        "get_host_session_options": _remote_host_call,
+        "start_host_session": _remote_host_call,
+        "list_host_sessions": _remote_host_call,
+        "get_host_session": _remote_host_call,
+        "send_host_session_message": _remote_host_call,
+        "get_host_session_resume_status": _remote_host_call,
+        "cancel_host_session_resume": _remote_host_call,
     }
 
     def call(self, name: str, arguments: dict[str, Any], meta: dict[str, Any] | None = None) -> Any:
         method = self.TOOLS.get(name)
         if method is None:
             raise KeyError(f"Unknown MCP tool: {name}")
+        if name in _HOST_REMOTE_TOOLS:
+            self._call_context.meta = meta or {}
+            try:
+                return method(self, name, **arguments)
+            finally:
+                self._call_context.meta = {}
         if name in {"create_task", "run_project_skill"}:
             self._call_context.meta = meta or {}
             try:
@@ -353,11 +624,12 @@ class AgentSlackMCP:
             finally:
                 self._call_context.meta = {}
         arguments = dict(arguments)
-        arguments.pop("session_id", None)
+        if name not in _HOST_REMOTE_TOOLS:
+            arguments.pop("session_id", None)
         return method(self, **arguments)
 
 
-def _tool_definitions() -> list[dict[str, Any]]:
+def _tool_definitions(include_host_sessions: bool = False) -> list[dict[str, Any]]:
     fields = {
         "get_project_status": {},
         "get_agent_status": {"agent_id": {"type": "string"}},
@@ -378,6 +650,13 @@ def _tool_definitions() -> list[dict[str, Any]]:
         "download_task_artifact": {"task_id": {"type": "string"}, "artifact_id": {"type": "string"}},
         "list_project_skills": {},
         "run_project_skill": {"agent_id": {"type": "string"}, "skill_name": {"type": "string"}, "instruction": {"type": "string"}, "session_id": {"type": "string", "maxLength": 128, "pattern": "^[A-Za-z0-9._:-]+$", "description": "Pass the session_id returned by earlier calls in this conversation to continue the same Agent Slack session."}},
+        "get_host_session_options": {"query": {"type": "string", "maxLength": 256}},
+        "start_host_session": {"directory": {"type": "string", "description": "Unique folder name or exact directory token from get_host_session_options"}, "provider": {"type": "string", "enum": ["codex", "claude"]}, "model": {"type": "string"}, "message": {"type": "string", "maxLength": 8000}, "request_id": {"type": "string", "maxLength": 128}},
+        "list_host_sessions": {"scope": {"type": "string", "enum": ["active", "all"], "default": "active"}, "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20}, "project": {"type": "string", "maxLength": 256}, "query": {"type": "string", "maxLength": 256}},
+        "get_host_session": {"session_id": {"type": "string"}, "message_limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20}},
+        "send_host_session_message": {"model": {"type": "string", "description": "Optional model ID for this turn from the session provider"}, "queue_if_busy": {"type": "boolean"}, "session_id": {"type": "string"}, "message": {"type": "string", "maxLength": 8000}, "request_id": {"type": "string", "maxLength": 128}, "wait_seconds": {"type": "number", "minimum": 0, "maximum": 50}},
+        "get_host_session_resume_status": {"request_id": {"type": "string"}, "session_id": {"type": "string"}, "after": {"type": "integer", "minimum": -1}},
+        "cancel_host_session_resume": {"session_id": {"type": "string"}},
     }
     required = {
         "get_agent_status": [], "search_memory": ["query"],
@@ -388,13 +667,23 @@ def _tool_definitions() -> list[dict[str, Any]]:
         "list_task_artifacts": ["task_id"], "get_task_artifact": ["task_id", "artifact_id"],
         "download_task_artifact": ["task_id", "artifact_id"],
         "run_project_skill": ["agent_id", "skill_name", "instruction"],
+        "start_host_session": ["directory", "provider", "message"],
+        "get_host_session": ["session_id"], "send_host_session_message": ["session_id", "message"],
+        "get_host_session_resume_status": ["session_id"], "cancel_host_session_resume": ["session_id"],
     }
+    names = [name for name in AgentSlackMCP.TOOLS if include_host_sessions or name not in _HOST_REMOTE_TOOLS]
     return [{"name": name, "description": (
                 f"AgentSlack project-scoped {name}. Pass the session_id returned by earlier calls in this conversation to continue the same Agent Slack session."
-                if name in {"create_task", "run_project_skill"} else f"AgentSlack project-scoped {name}"),
-             "inputSchema": {"type": "object", "required": ["workspace_key", *required.get(name, [])],
-                              "properties": {"workspace_key": {"type": "string"}, **fields[name]}}}
-            for name in AgentSlackMCP.TOOLS]
+                if name in {"create_task", "run_project_skill"} else
+                "Suggest known directory names by prefix or substring and list native provider/model IDs." if name == "get_host_session_options" else
+                "Start a new native session with its first message. Poll get_host_session_resume_status using poll_session_id, then use the completed session_id for follow-ups." if name == "start_host_session" else
+                f"Owner-enabled remote native host-session tool: {name}. No transcript paths are returned."
+                if name in _HOST_REMOTE_TOOLS else f"AgentSlack project-scoped {name}"),
+             "inputSchema": {"type": "object", "required": (["workspace_key", *required.get(name, [])]
+                                                               if name not in _HOST_REMOTE_TOOLS else required.get(name, [])),
+                              "properties": ({"workspace_key": {"type": "string"}, **fields[name]}
+                                             if name not in _HOST_REMOTE_TOOLS else fields[name])}}
+            for name in names]
 
 
 def serve_stdio(adapter: AgentSlackMCP) -> None:
@@ -431,17 +720,18 @@ def handle_jsonrpc(adapter: AgentSlackMCP, request: dict[str, Any]) -> dict[str,
             "supportedVersions": ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"],
             "capabilities": {"tools": {}, "resources": {}},
             "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "agent-slack", "version": "1"}},
-            "instructions": "AgentSlack provides project-scoped files, memory, status, and durable tasks. Every tool requires workspace_key.",
+            "instructions": ("AgentSlack provides project-scoped files, memory, status, and durable tasks. "
+                             "Project tools require workspace_key. Owner-enabled host-session tools do not."),
             "ttlMs": 0,
             "cacheScope": "private",
         }
     elif method == "tools/list":
-        result = {"tools": _tool_definitions(), "ttlMs": 0, "cacheScope": "private"}
+        result = {"tools": _tool_definitions(adapter.remote_host_sessions_enabled()), "ttlMs": 0, "cacheScope": "private"}
     elif method == "tools/call":
         params = request.get("params") or {}
         tool_name = str(params.get("name") or "")
         arguments = dict(params.get("arguments") or {})
-        if tool_name not in {"create_task", "run_project_skill"}:
+        if tool_name not in {"create_task", "run_project_skill", *_HOST_REMOTE_TOOLS}:
             arguments.pop("session_id", None)
         try:
             value = adapter.call(tool_name, arguments, meta=params.get("_meta") if isinstance(params.get("_meta"), dict) else None)

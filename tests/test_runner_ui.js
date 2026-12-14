@@ -34,7 +34,7 @@ function harness() {
     } },
     document: { createElement: () => ({ value: '', textContent: '', title: '', disabled: false, selected: false }) },
   };
-  vm.runInNewContext(`${extractFunction('fillRunnerSelect')}\nglobalThis.fill = fillRunnerSelect;`, context);
+  vm.runInNewContext(`${extractFunction('fillModels')}\n${extractFunction('fillRunnerSelect')}\nglobalThis.fill = fillRunnerSelect;`, context);
   const agent = select(); const model = select();
   return { context, agent, model };
 }

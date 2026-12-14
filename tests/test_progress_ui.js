@@ -32,22 +32,34 @@ function progressDom() {
     clearInterval: (timer) => cleared.push(timer),
   };
   vm.runInNewContext([
+    extractFunction("createProgressHeader"),
+    extractFunction("createHostProgress"),
     extractFunction("progressActions"),
     extractFunction("createHostProgressStep"),
     extractFunction("renderManagedProgress"),
     extractFunction("clearManagedProgress"),
-    "globalThis.progress = { renderManagedProgress, clearManagedProgress };",
+    "globalThis.progress = { createHostProgress, renderManagedProgress, clearManagedProgress };",
   ].join("\n"), context);
   return { ...context.progress, Element, cleared };
 }
 
-test("host session progress renders only for a running session and is rebuilt away on finish", () => {
-  assert.match(app, /session\.status === "Running" && \(session\.progress\?\.length \|\| session\.subagents\?\.length\)\) renderHostProgress/);
-  assert.match(app, /function renderHostProgress\(steps, subagents = \[\]\)/);
-  assert.match(app, /\$\("messages"\)\.appendChild\(details\)/);
-  assert.match(app, /const visible = allSteps\.slice\(-4\)/);
-  assert.match(app, /function createHostProgressStep\(step\)/);
-  assert.match(app, /progress-spinner/);
+test("native working bar previews tools separately from assistant messages", () => {
+  const { createHostProgress } = progressDom();
+  const panel = createHostProgress([
+    { kind: "commentary", label: "Already in chat" },
+    { kind: "tool", label: "Bash: private command", state: "done" },
+    { kind: "tool_result", label: "private output" },
+    { kind: "tool", label: "Read: src/app.js", state: "running" },
+  ]);
+  const [header, list] = panel.children;
+  assert.equal(header.children[1].textContent, "Working…");
+  assert.equal(list.children.length, 2);
+  assert.equal(list.children[0].children[1].textContent, "Bash");
+  assert.equal(list.children[1].children[1].textContent, "Read: src/app.js");
+  assert.match(list.children[1].className, /step-running/);
+  assert.equal(createHostProgress().children[0].children[1].textContent, "Working…");
+  assert.match(app, /session.status === "Running".*createHostProgress\(session.progress\)/);
+  assert.match(app, /child.status === "running".*createHostProgress\(child.progress\)/);
 });
 
 test("managed agent rows announce work and leave only final body on completion", () => {

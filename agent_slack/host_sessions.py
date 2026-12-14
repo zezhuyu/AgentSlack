@@ -14,19 +14,49 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from . import claude_channel
 from .titles import is_injected, short_title
 
 _SUMMARY_CACHE: dict[str, tuple[int, int, dict[str, Any] | None]] = {}
 _CHILD_CACHE: dict[str, tuple[int, int, dict[str, Any] | None]] = {}
-_RESUME_LOCK = threading.Lock()
+# A completed worker starts the next queued turn under the same lock.
+_RESUME_LOCK = threading.RLock()
+_STARTING_THREADS: dict[str, str] = {}  # native Codex ID -> launch job until first turn finishes
+_RESUME_QUEUES: dict[str, list[dict[str, Any]]] = {}
+_RESUME_RECEIPTS: dict[tuple[str, str], dict[str, Any]] = {}
 _NOTIFY_STATE_LOCK = threading.RLock()
 _RESUMES: dict[str, dict[str, Any]] = {}
 _RESUME_OUTPUT: set[tuple[str, int]] = set()
 _TRANSCRIPT_CACHE: dict[str, tuple[int, int, int, bytes, list[dict[str, Any]]]] = {}
 _RESUME_ALIASES: dict[str, str] = {}
+_RESUME_ALIAS_TIMESTAMPS: dict[str, float] = {}
+_RESUME_ALIASES_LOADED = False
+_RESUME_ALIASES_LOCK = threading.Lock()
 _CHILD_FILES_CACHE: dict[str, tuple[float, list[tuple[Path, str, str]]]] = {}
 _CHILD_FILES_LOCK = threading.Lock()
 _CHILD_FILES_TTL = 2.0
+
+_TRANSCRIPT_INJECTION_BLOCKS = re.compile(
+    r"<(system-reminder|claude-mem-context|claude-mem)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL
+)
+_CLAUDE_COMMAND_WRAPPER = re.compile(
+    r"<command-name>\s*(.*?)\s*</command-name>(?:\s*<command-args>(.*?)</command-args>)?",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _display_transcript_text(body: str, role: str) -> str:
+    """Remove provider-injected context and render Claude slash-command wrappers as the command."""
+    body = _TRANSCRIPT_INJECTION_BLOCKS.sub("", body)
+    if "claude-mem" in body.lower():
+        return ""
+    if role == "user":
+        body = _CLAUDE_COMMAND_WRAPPER.sub(
+            lambda match: " ".join(part.strip() for part in match.groups() if part and part.strip()), body
+        )
+        if is_injected(body):
+            return ""
+    return body.strip()
 
 
 def _final_fingerprint(path: Path, backend: str) -> str:
@@ -53,10 +83,11 @@ def _final_fingerprint(path: Path, backend: str) -> str:
         if not final_marker:
             return ""
         if backend == "claude":
-            rows = _claude_messages(path)[0]
+            rows = _claude_messages(path, rows_raw)[0]
         else:
-            rows = _codex_messages(path)[0]
-        answer = next((item["body"] for item in reversed(rows) if item["author_type"] == "assistant"), "")
+            rows = _codex_messages(path, turn_rows)[0]
+        answer = next((item["body"] for item in reversed(rows)
+                       if item["author_type"] == "assistant" and item.get("phase") != "commentary"), "")
         return hashlib.sha256(answer.encode("utf-8")).hexdigest() if answer else ""
     except (OSError, ValueError):
         return ""
@@ -249,20 +280,49 @@ def _claude_background_conflict(result: subprocess.CompletedProcess[str]) -> boo
                for value in candidates)
 
 
+def _release_idle_claude(executable: str, session_id: str, result: subprocess.CompletedProcess[str]) -> bool:
+    """Release only a finished local owner after an unambiguous pre-turn rejection."""
+    if result.returncode != 1 or (result.stdout or "").strip():
+        return False
+    match = re.search(r"(?m)^Error: That session is running in the background \(([0-9a-f]{8})\)", result.stderr or "")
+    if not match or match[1] != session_id[:8]:
+        return False
+    token = getattr(_RESUME_CONTEXT, "token", None)
+    try:
+        if str(uuid.UUID(session_id)) != session_id:
+            return False
+        options = dict(cwd=str(Path.home()), stdin=subprocess.DEVNULL, capture_output=True,
+                       text=True, timeout=10, check=True)
+        agents = json.loads(subprocess.run([executable, "agents", "--json"], **options).stdout)
+        if not isinstance(agents, list) or not all(isinstance(a, dict) for a in agents):
+            return False
+        owners = [a for a in agents if a.get("id") == match[1] or a.get("sessionId") == session_id]
+        if len(owners) != 1:
+            return False
+        owner = owners[0]
+        if (owner.get("sessionId"), owner.get("id"), owner.get("kind"), owner.get("state"), owner.get("status")) != (
+                session_id, match[1], "background", "done", "idle"):
+            return False
+        with _RESUME_LOCK:
+            job = _RESUMES.get(session_id, {})
+            if token and (job.get("token") != token or job.get("status") != "running" or job.get("source") != "local"):
+                return False
+        subprocess.run([executable, "stop", match[1]], **options)
+        return True
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return False
+
+
 def _codex_active_writer_conflict(result: subprocess.CompletedProcess[str]) -> bool:
     output = f"{result.stderr or ''}\n{result.stdout or ''}"
     return "already has an active writer" in output.lower()
 
 
-def _codex_fork_session_id(output: str) -> str:
-    for line in output.splitlines():
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(event, dict) and event.get("type") == "thread.started" and event.get("thread_id"):
-            return str(event["thread_id"])
-    return ""
+def _codex_server_args() -> list[str]:
+    # Use the same local daemon as the terminal TUI. A standalone exec
+    # process cannot acquire a thread already owned by that daemon.
+    socket = _roots()[1].parent / "app-server-control" / "app-server-control.sock"
+    return ["--remote", "unix://"] if socket.is_socket() else []
 
 
 def _resume_event(session_id: str, payload: dict[str, Any]) -> None:
@@ -290,7 +350,7 @@ def _resume_event(session_id: str, payload: dict[str, Any]) -> None:
     elif kind == "system":
         result_id = str(payload.get("session_id") or "")
     elif kind == "item.delta":
-        text = str(payload.get("delta") or "")
+        text = _codex_text_delta(payload)
         assistant = True
     elif kind in {"item.updated", "item.completed", "item.started"}:
         item = payload.get("item") or {}
@@ -298,12 +358,27 @@ def _resume_event(session_id: str, payload: dict[str, Any]) -> None:
             text = str(item.get("text") or _text(item.get("content")) or "")
             assistant = True
     if result_id:
+        _load_resume_aliases()
         with _RESUME_LOCK:
             state = _RESUMES.get(session_id)
             if state and state.get("status") == "running":
                 state["session_id"] = result_id
+                if state.get("launching") and result_id != session_id:
+                    _STARTING_THREADS[result_id] = session_id
                 if result_id != session_id:
                     _RESUME_ALIASES[session_id] = result_id
+                    _RESUME_ALIAS_TIMESTAMPS[session_id] = time.time()
+                    persist_alias = True
+                else:
+                    persist_alias = False
+            else:
+                persist_alias = False
+        if persist_alias:
+            try:
+                with _RESUME_ALIASES_LOCK:
+                    _save_resume_aliases()
+            except OSError as exc:
+                print(f"[resume] alias persistence failed: {exc}", file=sys.stderr, flush=True)
     if not text:
         return
     with _RESUME_LOCK:
@@ -347,7 +422,10 @@ def _text(value: Any) -> str:
     return ""
 
 
-def _transcript_rows(path: Path, limit: int = 4 * 1024 * 1024) -> list[dict[str, Any]]:
+_TRANSCRIPT_LIMIT = 4 * 1024 * 1024
+
+
+def _transcript_rows(path: Path, limit: int = _TRANSCRIPT_LIMIT) -> list[dict[str, Any]]:
     """Read and parse a transcript tail once; append-only changes parse only new rows."""
     try:
         stat = path.stat()
@@ -428,34 +506,86 @@ def _tail_lines(path: Path, limit: int = 4 * 1024 * 1024) -> list[str]:
     return [json.dumps(row, ensure_ascii=False) for row in _transcript_rows(path, limit)]
 
 
+def _channel_prompt(row: dict[str, Any]) -> str:
+    if row.get("type") != "user":
+        return ""
+    content = _text((row.get("message") or {}).get("content"))
+    match = re.fullmatch(r'<channel\s+[^>]*source="agent_slack_live"[^>]*>(.*)</channel>', content, re.S)
+    return match.group(1).strip() if match else ""
+
+
+def _live_claude_turn(path: Path, session_id: str, body: str) -> dict[str, Any] | None:
+    offset = path.stat().st_size
+    request = claude_channel.send(session_id, body)
+    if not request:
+        return None
+    # The MCP acknowledgement only confirms delivery to the channel process.
+    # Require this request's transcript marker before accepting a response.
+    started = time.monotonic()
+    deadline = started + _resume_timeout()
+    token = getattr(_RESUME_CONTEXT, "token", None)
+    seen = False
+    with path.open("rb") as transcript:
+        transcript.seek(offset)
+        while time.monotonic() < deadline:
+            with _RESUME_LOCK:
+                if token and (session_id, token) in _RESUME_CANCELLED:
+                    raise ValueError("Cancelled")
+            pos = transcript.tell()
+            line = transcript.readline()
+            if not line.endswith(b"\n"):
+                transcript.seek(pos)
+                if not seen and time.monotonic() > started + 60:
+                    raise ValueError("Claude has not confirmed delivery. Check the channel prompt in the terminal before retrying.")
+                time.sleep(0.25)
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if row.get("isSidechain"):
+                continue
+            if not seen:
+                seen = request.encode() in line and row.get("type") in {"user", "attachment"}
+                continue
+            message = row.get("message") or {}
+            if row.get("type") == "user" and _text(message.get("content")) and not row.get("isMeta"):
+                raise ValueError("Another terminal turn started. Check the transcript before retrying.")
+            if row.get("type") == "assistant" and message.get("stop_reason") == "end_turn":
+                reply = _text(message.get("content"))
+                _resume_event(session_id, row)
+                return {"session_id": session_id, "reply": reply}
+    raise ValueError("Timed out waiting for Claude. The terminal session may still be working.")
+
+
 def _claude_messages(path: Path, rows: list[dict[str, Any]] | None = None) -> tuple[list[dict[str, str]], str, str]:
     messages: list[dict[str, str]] = []
     cwd = ""
     title = ""
     user_body = ""
     assistant_parts: dict[str, list[str]] = {}
-    assistant_order: list[str] = []
 
     def finish_turn() -> None:
-        nonlocal user_body, assistant_parts, assistant_order
-        if not user_body:
-            return
-        messages.append({"author_type": "user", "author_label": "You", "body": user_body})
-        if assistant_order:
-            last_id = assistant_order[-1]
-            body = "\n\n".join(assistant_parts[last_id])
+        nonlocal user_body, assistant_parts
+        if user_body:
+            messages.append({"author_type": "user", "author_label": "You", "body": user_body})
+        elif assistant_parts and (not path.is_file() or path.stat().st_size <= _TRANSCRIPT_LIMIT):
+            # Ignore orphaned replies unless the prompt fell outside the transcript tail.
+            assistant_parts.clear()
+        for parts in assistant_parts.values():
+            body = "\n\n".join(parts)
             if body:
                 messages.append({"author_type": "assistant", "author_label": "Claude", "body": body})
         user_body = ""
         assistant_parts = {}
-        assistant_order = []
 
     for row in rows if rows is not None else _transcript_rows(path):
         cwd = cwd or str(row.get("cwd") or "")
-        if row.get("type") not in {"user", "assistant"} or row.get("isSidechain") or row.get("isMeta"):
+        channel_body = _channel_prompt(row)
+        if row.get("type") not in {"user", "assistant"} or row.get("isSidechain") or (row.get("isMeta") and not channel_body):
             continue
         message = row.get("message") or {}
-        body = _text(message.get("content"))
+        body = channel_body or _display_transcript_text(_text(message.get("content")), str(message.get("role") or row.get("type")))
         if not body:
             continue
         role = str(message.get("role") or row.get("type"))
@@ -465,14 +595,9 @@ def _claude_messages(path: Path, rows: list[dict[str, Any]] | None = None) -> tu
             finish_turn()
             user_body = body
             title = title or body.splitlines()[0][:100]
-        elif user_body:
-            message_id = str(message.get("id") or f"__row_{len(assistant_order)}_{len(assistant_parts)}")
-            if message_id not in assistant_parts:
-                assistant_parts[message_id] = []
-            elif message_id in assistant_order:
-                assistant_order.remove(message_id)
-            assistant_order.append(message_id)
-            assistant_parts[message_id].append(body)
+        else:
+            message_id = str(message.get("id") or f"__row_{len(assistant_parts)}")
+            assistant_parts.setdefault(message_id, []).append(body)
     finish_turn()
     return messages, cwd, title
 
@@ -482,18 +607,6 @@ def _codex_messages(path: Path, rows: list[dict[str, Any]] | None = None) -> tup
     cwd = ""
     session_id = path.stem.removeprefix("rollout-")
     title = ""
-    user_body = ""
-    answer = ""
-
-    def finish_turn() -> None:
-        nonlocal user_body, answer
-        if user_body:
-            messages.append({"author_type": "user", "author_label": "You", "body": user_body})
-            if answer:
-                messages.append({"author_type": "assistant", "author_label": "Codex", "body": answer})
-        user_body = ""
-        answer = ""
-
     for row in rows if rows is not None else _transcript_rows(path):
         payload = row.get("payload") or {}
         if row.get("type") == "session_meta":
@@ -504,19 +617,20 @@ def _codex_messages(path: Path, rows: list[dict[str, Any]] | None = None) -> tup
         role = str(payload.get("role") or "")
         if role not in {"user", "assistant"}:
             continue
-        if role == "assistant" and payload.get("phase") not in {None, "final_answer"}:
+        if role == "assistant" and (payload.get("phase") not in {None, "commentary", "final_answer"}
+                                    or payload.get("recipient") not in {None, "all"}):
             continue
-        body = _text(payload.get("content"))
+        body = _display_transcript_text(_text(payload.get("content")), role)
         if not body:
             continue
         if role == "user":
-            finish_turn()
-            user_body = body
             title = title or body.splitlines()[0][:100]
+            messages.append({"author_type": "user", "author_label": "You", "body": body})
         else:
-            if user_body:
-                answer = body
-    finish_turn()
+            message = {"author_type": "assistant", "author_label": "Codex", "body": body}
+            if payload.get("phase") == "commentary":
+                message["phase"] = "commentary"
+            messages.append(message)
     return messages, cwd, title, session_id
 
 
@@ -596,6 +710,54 @@ def _claude_queue(path: Path, rows: list[dict[str, Any]] | None = None) -> list[
     return _queue_from_rows(rows if rows is not None else _transcript_rows(path))
 
 
+# Only fixed captions can come from shell commands or Codex's JavaScript wrapper.
+# Never execute the input or copy its arguments into the activity feed.
+_ACTIVITY_LABELS = (
+    (r"(?:^|await\s+)tools\.write_stdin\b", "Check running process"),
+    (r"(?:^|await\s+)tools\.web__run\b", "Search the web"),
+    (r"(?:^|await\s+)tools\.view_image\b", "Inspect image"),
+    (r"(?:^|await\s+)tools\.mcp__seens_notify__notify\b", "Send notification"),
+    (r"\b(?:apply_patch|write_text)\b", "Edit files"),
+    (r"\bpytest\b", "Run Python tests"),
+    (r"\bnode\s+--test\b", "Run JavaScript tests"),
+    (r"\bnode\s+--check\b", "Check JavaScript syntax"),
+    (r"\bplaywright\b", "Test browser UI"),
+    (r"\bgit\s+status\b", "Check Git status"),
+    (r"\bgit\s+diff\b", "Review changes"),
+    (r"\b(?:npm|pnpm|yarn)\s+(?:run\s+)?build\b|build-backend\.sh", "Build app"),
+    (r"\bcodesign\b", "Check or sign app"),
+    (r"\bcurl\b", "Check HTTP"),
+    (r"\b(?:_progress|get_host_session|_transcript_rows)\(", "Inspect session"),
+    (r"\bmdb\s+search\b", "Search project memory"),
+    (r"\bmdb\s+handoff\s+write\b", "Save project handoff"),
+    (r"\b(?:rg|grep|find)\s", "Search files"),
+    (r"\b(?:cat|head|tail|sed -n)\s", "Read files"),
+    (r"\b(?:ps|pgrep)\s", "Check processes"),
+)
+
+
+def _tool_preview(name: str, value: Any) -> str:
+    if name in {"wait", "write_stdin"}:
+        return "Check running process"
+    if name.lower() not in {"exec", "exec_command", "bash", "shell", "shell_command", "terminal", "powershell"}:
+        return name[:120]
+    if isinstance(value, dict):
+        value = value.get("command") or value.get("cmd")
+    source = value[:4096] if isinstance(value, str) else ""
+    labels = []
+    for pattern, caption in _ACTIVITY_LABELS:
+        if re.search(pattern, source):
+            labels.append(caption)
+            if len(labels) == 2:
+                break
+    if len(labels) < 2 and "Run Python tests" not in labels:
+        if re.search(r"\bpython[23]?\s", source):
+            labels.append("Run Python")
+        elif re.search(r"\bnode\s", source):
+            labels.append("Run JavaScript")
+    return " · ".join(labels) or "Run script"
+
+
 def _progress(path: Path, backend: str, rows: list[dict[str, Any]] | None = None) -> list[dict[str, str]]:
     """Return safe, bounded activity for the current unfinished provider turn."""
     rows = rows if rows is not None else _transcript_rows(path)
@@ -634,35 +796,38 @@ def _progress(path: Path, backend: str, rows: list[dict[str, Any]] | None = None
                 kind = block.get("type")
                 if kind == "tool_use":
                     value = block.get("input") or {}
-                    hint = next((str(value[k]) for k in ("command", "file_path", "path", "pattern") if isinstance(value, dict) and value.get(k)), "")
-                    label = (str(block.get("name") or "Tool") + (": " + hint if hint else ""))[:120]
+                    hint = next((str(value[k]) for k in ("file_path", "path", "pattern") if isinstance(value, dict) and value.get(k)), "")
+                    label = (_tool_preview(str(block.get("name") or "Tool"), value) + (": " + hint if hint else ""))[:120]
                     tool_by_id[str(block.get("id") or "")] = len(steps)
                     steps.append({"id": str(block.get("id") or len(steps)), "kind": "tool", "label": label, "state": "running", "at": str(row.get("timestamp") or "")})
                 elif kind == "thinking" and block.get("thinking"):
                     steps.append({"id": str(len(steps)), "kind": "thinking", "label": "Thinking", "state": "done", "at": str(row.get("timestamp") or "")})
                 elif kind == "text" and str(block.get("text") or "").strip() and not final:
-                    steps.append({"id": str(len(steps)), "kind": "commentary", "label": str(block["text"]).strip()[:120], "state": "done", "at": str(row.get("timestamp") or "")})
+                    label = _display_transcript_text(str(block["text"]), "assistant")
+                    if label:
+                        steps.append({"id": str(len(steps)), "kind": "commentary", "label": label[:120], "state": "done", "at": str(row.get("timestamp") or "")})
         else:
             payload = row.get("payload") or {}
             if row.get("type") == "event_msg":
                 if payload.get("type") == "task_complete": final = True
                 if payload.get("type") in {"tool_started", "function_call"}:
                     name = str(payload.get("name") or payload.get("tool_name") or "Tool")
-                    hint = str((payload.get("arguments") or {}).get("command") or (payload.get("arguments") or {}).get("file_path") or "") if isinstance(payload.get("arguments"), dict) else ""
-                    steps.append({"id": str(len(steps)), "kind": "tool", "label": (name + (": " + hint if hint else ""))[:120], "state": "running", "at": str(row.get("timestamp") or "")})
+                    label = _tool_preview(name, payload.get("arguments"))
+                    steps.append({"id": str(len(steps)), "kind": "tool", "label": label, "state": "running", "at": str(row.get("timestamp") or "")})
             elif row.get("type") == "response_item":
                 item = payload
-                if item.get("type") in {"function_call", "tool_call"}:
+                if item.get("type") in {"function_call", "tool_call", "custom_tool_call"}:
                     name = str(item.get("name") or "Tool")
+                    label = _tool_preview(name, item.get("input") or item.get("arguments"))
                     call_id = str(item.get("call_id") or len(steps))
                     tool_by_id[call_id] = len(steps)
-                    steps.append({"id": call_id, "kind": "tool", "label": name[:120], "state": "running", "at": str(row.get("timestamp") or "")})
-                elif item.get("type") in {"function_call_output", "tool_result"}:
+                    steps.append({"id": call_id, "kind": "tool", "label": label, "state": "running", "at": str(row.get("timestamp") or "")})
+                elif item.get("type") in {"function_call_output", "tool_result", "custom_tool_call_output"}:
                     idx = tool_by_id.get(str(item.get("call_id") or item.get("tool_call_id") or ""))
                     if idx is not None:
                         steps[idx]["state"] = "done"
                 elif item.get("type") == "message" and item.get("role") == "assistant" and item.get("phase") == "commentary":
-                    body = _text(item.get("content"))
+                    body = _display_transcript_text(_text(item.get("content")), "assistant")
                     if body: steps.append({"id": str(len(steps)), "kind": "commentary", "label": body[:120], "state": "done", "at": str(row.get("timestamp") or "")})
     if final:
         return []
@@ -759,6 +924,30 @@ def _session_title(backend: str, session_id: str, head_rows: list[dict[str, Any]
     return f"{project} session", "fallback"
 
 
+def _is_interrupt_row(row: dict[str, Any]) -> bool:
+    text = _text((row.get("message") or {}).get("content"))
+    return text.strip().startswith("[Request interrupted by user")
+
+
+def _tail_has_text(tail: str, backend: str) -> bool:
+    """True when the window holds at least one user/assistant row with readable text (not just tool traffic)."""
+    for line in tail.splitlines():
+        if '"user"' not in line and '"assistant"' not in line and '"message"' not in line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if backend == "claude":
+            if row.get("type") in {"user", "assistant"} and _text((row.get("message") or {}).get("content")).strip():
+                return True
+        else:
+            payload = row.get("payload") or {}
+            if row.get("type") == "response_item" and payload.get("type") == "message" and _text(payload.get("content")).strip():
+                return True
+    return False
+
+
 def _summary(path: Path, backend: str) -> dict[str, Any] | None:
     try:
         stat = path.stat()
@@ -772,15 +961,24 @@ def _summary(path: Path, backend: str) -> dict[str, Any] | None:
             first_line = source.readline(4 * 1024 * 1024)
             head = first_line.decode("utf-8", errors="replace") + source.read(192 * 1024).decode("utf-8", errors="replace")
             size = source.seek(0, os.SEEK_END)
-            source.seek(max(0, size - 128 * 1024))
-            tail = source.read().decode("utf-8", errors="replace")
+            # Some transcripts end with huge request-log rows and no readable message in the last 128 KB.
+            # Widen the window (up to 16 MiB) until a message turns up, otherwise the session looks empty
+            # and every lookup says "not found".
+            for window in (128 * 1024, 1024 * 1024, 4 * 1024 * 1024, 16 * 1024 * 1024):
+                source.seek(max(0, size - window))
+                tail = source.read().decode("utf-8", errors="replace")
+                if window >= size or _tail_has_text(tail, backend):
+                    break
         session_id = path.stem if backend == "claude" else path.stem.removeprefix("rollout-")
         cwd = ""
+        parent_thread_id = ""
+        forked_from_id = ""
         title = ""
         title_source = ""
         prompts: list[str] = []
         preview = ""
         running = False
+        session_meta_seen = False
         head_rows = []
         for line in head.splitlines():
             try:
@@ -803,7 +1001,19 @@ def _summary(path: Path, backend: str) -> dict[str, Any] | None:
                 payload = row.get("payload") or {}
                 if row.get("type") == "session_meta":
                     cwd = cwd or str(payload.get("cwd") or "")
-                    session_id = str(payload.get("id") or session_id)
+                    # A rollout can embed metadata from another thread later in
+                    # its head window. Its first session_meta is authoritative.
+                    if not session_meta_seen:
+                        session_id = str(payload.get("id") or session_id)
+                        source = payload.get("source") or {}
+                        source = source if isinstance(source, dict) else {}
+                        subagent = source.get("subagent") or {}
+                        subagent = subagent if isinstance(subagent, dict) else {}
+                        thread_spawn = subagent.get("thread_spawn") or {}
+                        thread_spawn = thread_spawn if isinstance(thread_spawn, dict) else {}
+                        parent_thread_id = str(payload.get("parent_thread_id") or thread_spawn.get("parent_thread_id") or "")
+                        forked_from_id = str(payload.get("forked_from_id") or "")
+                        session_meta_seen = True
                 role = str(payload.get("role") or "")
                 body = _text(payload.get("content")) if row.get("type") == "response_item" and payload.get("type") == "message" else ""
             if role == "user" and body and not is_injected(body) or role == "user" and "<command-name>" in body:
@@ -815,8 +1025,14 @@ def _summary(path: Path, backend: str) -> dict[str, Any] | None:
                     running = payload.get("type") == "task_started"
                     break
         else:
-            latest_turn_message = next((row for row in reversed(tail_rows) if row.get("type") in {"user", "assistant"} and not row.get("isSidechain")), None)
-            if latest_turn_message:
+            latest_turn_message = next((row for row in reversed(tail_rows)
+                                        if (row.get("type") in {"user", "assistant"} and not row.get("isSidechain"))
+                                        or (row.get("type") == "system" and row.get("subtype") == "turn_duration")), None)
+            if latest_turn_message and latest_turn_message.get("type") == "system":
+                running = False  # Claude writes turn_duration when a turn is over, whatever the last message looked like
+            elif latest_turn_message and latest_turn_message.get("type") == "user" and _is_interrupt_row(latest_turn_message):
+                running = False  # the user stopped the turn; nothing is working any more
+            elif latest_turn_message:
                 if latest_turn_message.get("type") == "user":
                     running = time.time() - stat.st_mtime < 15 * 60
                 else:
@@ -851,6 +1067,8 @@ def _summary(path: Path, backend: str) -> dict[str, Any] | None:
         return None
     result = {
         "session_id": session_id,
+        "parent_thread_id": parent_thread_id,
+        "forked_from_id": forked_from_id,
         "agent_type": backend,
         "project_name": project,
         "project_root": cwd,
@@ -868,6 +1086,54 @@ def _summary(path: Path, backend: str) -> dict[str, Any] | None:
     return dict(result)
 
 
+LIVENESS_IDLE_SECONDS = 60
+_PROCESS_CACHE: dict[str, Any] = {"at": 0.0, "procs": []}
+
+
+def _live_agent_processes() -> list[dict[str, str]]:
+    """Running claude/codex processes with their working directory and arguments (cached for a few seconds)."""
+    now = time.monotonic()
+    if now - float(_PROCESS_CACHE["at"]) < 3:
+        return list(_PROCESS_CACHE["procs"])
+    procs: list[dict[str, str]] = []
+    try:
+        listing = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=5).stdout
+        pids = []
+        for line in listing.splitlines():
+            pid, _, command = line.strip().partition(" ")
+            executable = Path(command.split(" ", 1)[0]).name if command else ""
+            if re.search(r"daemon|bg-pty-host|--bg-spare|app-server|mcp", command):
+                continue  # Claude/Codex infrastructure, not a session
+            if pid.isdigit() and executable in {"claude", "codex", "node"} and re.search(r"(^|/)(claude|codex)(\s|$)", command.split(" -", 1)[0] if executable == "node" else command):
+                pids.append(pid)
+                procs.append({"pid": pid, "command": command, "cwd": ""})
+        if pids:
+            out = subprocess.run(["lsof", "-a", "-d", "cwd", "-p", ",".join(pids), "-Fpn"], capture_output=True, text=True, timeout=5).stdout
+            current = ""
+            by_pid = {item["pid"]: item for item in procs}
+            for line in out.splitlines():
+                if line.startswith("p"):
+                    current = line[1:]
+                elif line.startswith("n") and current in by_pid:
+                    by_pid[current]["cwd"] = line[1:]
+    except (OSError, subprocess.SubprocessError):
+        return [{"pid": "?", "command": "unknown", "cwd": ""}]  # cannot tell: assume alive, fall back to the timer
+    _PROCESS_CACHE.update(at=now, procs=procs)
+    return list(procs)
+
+
+def _agent_process_alive(summary: dict[str, Any]) -> bool:
+    """True when some claude/codex process could be working on this session (matched by id or project folder)."""
+    sid = str(summary.get("session_id") or "")
+    root = str(summary.get("project_root") or "")
+    for proc in _live_agent_processes():
+        if proc["command"] == "unknown" or (sid and sid in proc["command"]):
+            return True
+        if root and proc["cwd"] and proc["cwd"] == root:
+            return True
+    return False
+
+
 def _is_stopped(summary: dict[str, Any]) -> bool:
     stopped_at = _STOPPED_AT.get(str(summary.get("session_id") or ""))
     return stopped_at is not None and float(summary.get("updated_epoch") or 0) <= stopped_at + 1
@@ -876,10 +1142,13 @@ def _is_stopped(summary: dict[str, Any]) -> bool:
 def _public_summary(summary: dict[str, Any]) -> dict[str, Any]:
     """Project cached metadata into a fresh public summary with live status."""
     result = {key: value for key, value in summary.items() if key not in {"running_hint", "updated_epoch", "status", "resuming"}}
-    with _RESUME_LOCK:
-        resuming = (_RESUMES.get(str(summary["session_id"]) or "") or {}).get("status") == "running"
+    resuming = _is_resuming(str(summary["session_id"]))
     fresh = time.time() - float(summary.get("updated_epoch") or 0) < 15 * 60
     stopped = _is_stopped(summary)
+    idle = time.time() - float(summary.get("updated_epoch") or 0)
+    if summary.get("running_hint") and not resuming and not stopped and idle > LIVENESS_IDLE_SECONDS \
+            and not _agent_process_alive(summary):
+        stopped = True  # the transcript says "mid-turn" but no agent process exists for it any more
     result["status"] = "Running" if (summary.get("running_hint") and fresh and not stopped) or resuming else "History"
     if result["status"] != "Running":
         result["queued_count"] = 0  # a stale queue belongs to a session that is no longer working
@@ -1043,7 +1312,27 @@ def _child_index() -> tuple[dict[str, list[dict[str, Any]]], dict[str, list[dict
 def _is_resuming(session_id: str) -> bool:
     """True while a native resume job for this session is running (lets a reloaded page re-attach to it)."""
     with _RESUME_LOCK:
-        return (_RESUMES.get(session_id) or {}).get("status") == "running"
+        return (_RESUMES.get(_STARTING_THREADS.get(session_id, session_id)) or {}).get("status") == "running"
+
+
+def _filename_session_id(path: Path, backend: str) -> str:
+    return path.stem if backend == "claude" else path.stem.removeprefix("rollout-")
+
+
+def _preferred_session_path(candidates: list[tuple[Path, str, dict[str, Any] | None]], session_id: str
+                            ) -> tuple[Path, str, dict[str, Any] | None]:
+    """Choose one transcript consistently: exact filename ID, then newest file."""
+    def modified_ns(path: Path) -> int:
+        try:
+            return path.stat().st_mtime_ns
+        except OSError:
+            return 0
+
+    return max(candidates, key=lambda item: (
+        _filename_session_id(item[0], item[1]) == session_id,
+        modified_ns(item[0]),
+        str(item[0]),
+    ))
 
 
 def list_host_sessions() -> list[dict[str, Any]]:
@@ -1054,7 +1343,7 @@ def list_host_sessions() -> list[dict[str, Any]]:
         if not parent_id: continue
         child = _child_summary(path, backend, parent_id)
         if child: indexed.setdefault(parent_id, []).append(child)
-    sessions = []
+    candidates: dict[str, list[tuple[Path, str, dict[str, Any]]]] = {}
     found_ids = set()
     for path, backend in _session_files():
         summary = _summary(path, backend)
@@ -1063,6 +1352,12 @@ def list_host_sessions() -> list[dict[str, Any]]:
         found_ids.add(sid)
         # Codex's child transcript may also be in the normal session glob.
         if str(path) in child_paths: continue
+        candidates.setdefault(sid, []).append((path, backend, summary))
+    sessions = []
+    for sid, choices in candidates.items():
+        path, backend, summary = _preferred_session_path(choices, sid)
+        if summary is None:
+            continue
         public = _public_summary(summary)
         public["resuming"] = _is_resuming(sid)
         children = indexed.get(sid, [])
@@ -1084,31 +1379,38 @@ def list_host_sessions() -> list[dict[str, Any]]:
 
 
 def get_host_session(session_id: str) -> dict[str, Any] | None:
-    session_id = _RESUME_ALIASES.get(session_id, session_id)
+    # Own transcript first; the fork alias only applies when the id no longer resolves by itself.
+    if _find_session_path_direct(session_id) is None:
+        session_id = _resolve_resume_alias(session_id)
     children, _ = _child_index()
+    matches = []
+    child_paths = {str(path) for path, _, _ in _child_files()}
     for path, backend in _session_files():
         summary = _summary(path, backend)
-        if summary and summary["session_id"] == session_id:
-            rows = _transcript_rows(path)
-            messages = _claude_messages(path, rows)[0] if backend == "claude" else _codex_messages(path, rows)[0]
-            messages = messages[-200:]
-            for message in messages:
-                message["body"] = message["body"][-50_000:]
-            progress = _progress(path, backend, rows)
-            public_children = [{key: value for key, value in child.items() if key not in {"path", "parent_id"}}
-                               for child in children.get(session_id, [])[:50]]
-            public = _public_summary(summary)
-            size_info = resume_size_info(path)
-            hints = []
-            if size_info["large"]:
-                hints.append(f"Large session ({size_info['size_mb']:.0f} MB): resuming can take a few minutes.")
-            incomplete = public["status"] != "Running" and _last_turn_incomplete(path, backend, rows)
-            if incomplete:
-                hints.append("This session ended mid-task; the agent may continue that work before answering.")
-            queued = _claude_queue(path, rows) if backend == "claude" and public["status"] == "Running" else []
-            return {**public, **size_info, "resuming": _is_resuming(session_id), "resume_hint": " ".join(hints), "last_turn_incomplete": incomplete,
-                    "messages": messages, "progress": progress, "queued": queued,
-                    "subagents": public_children}
+        if summary and summary["session_id"] == session_id and str(path) not in child_paths:
+            matches.append((path, backend, summary))
+    if matches:
+        path, backend, summary = _preferred_session_path(matches, session_id)
+        rows = _transcript_rows(path)
+        messages = _claude_messages(path, rows)[0] if backend == "claude" else _codex_messages(path, rows)[0]
+        messages = messages[-200:]
+        for message in messages:
+            message["body"] = message["body"][-50_000:]
+        progress = _progress(path, backend, rows)
+        public_children = [{key: value for key, value in child.items() if key not in {"path", "parent_id"}}
+                           for child in children.get(session_id, [])[:50]]
+        public = _public_summary(summary)
+        size_info = resume_size_info(path)
+        hints = []
+        if size_info["large"]:
+            hints.append(f"Large session ({size_info['size_mb']:.0f} MB): resuming can take a few minutes.")
+        incomplete = public["status"] != "Running" and _last_turn_incomplete(path, backend, rows)
+        if incomplete:
+            hints.append("This session ended mid-task; the agent may continue that work before answering.")
+        queued = _claude_queue(path, rows) if backend == "claude" and public["status"] == "Running" else []
+        return {**public, **size_info, "resuming": _is_resuming(session_id), "resume_hint": " ".join(hints), "last_turn_incomplete": incomplete,
+                "messages": messages, "progress": progress, "queued": queued,
+                "subagents": public_children}
     return None
 
 
@@ -1134,6 +1436,90 @@ _RESUME_ACTIVE_TOKEN: dict[str, str] = {}
 _RESUME_CANCELLED: set[tuple[str, str]] = set()
 _RESUME_CONTEXT = threading.local()
 LARGE_SESSION_MB = 25
+RESUME_ALIAS_MAX_AGE = 30 * 24 * 60 * 60
+
+
+def _resume_alias_path() -> Path:
+    return Path.home() / ".agent-slack" / "host_session_aliases.json"
+
+
+def _load_resume_aliases() -> None:
+    global _RESUME_ALIASES_LOADED
+    with _RESUME_ALIASES_LOCK:
+        if _RESUME_ALIASES_LOADED:
+            return
+        _RESUME_ALIASES_LOADED = True
+        try:
+            value = json.loads(_resume_alias_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        now = time.time()
+        if not isinstance(value, dict):
+            return
+        has_expired = False
+        for source, record in value.items():
+            if not isinstance(source, str) or not isinstance(record, dict):
+                has_expired = True
+                continue
+            target = record.get("session_id")
+            try:
+                updated = float(record.get("updated_at", 0))
+            except (TypeError, ValueError):
+                has_expired = True
+                continue
+            if isinstance(target, str) and target and 0 <= now - updated <= RESUME_ALIAS_MAX_AGE:
+                _RESUME_ALIASES[source] = target
+                _RESUME_ALIAS_TIMESTAMPS[source] = updated
+            else:
+                has_expired = True
+        if has_expired:
+            try:
+                _save_resume_aliases()
+            except OSError as exc:
+                print(f"[resume] alias pruning failed: {exc}", file=sys.stderr, flush=True)
+
+
+def _save_resume_aliases() -> None:
+    now = time.time()
+    aliases = {source: target for source, target in _RESUME_ALIASES.items()
+               if source and target and 0 <= now - _RESUME_ALIAS_TIMESTAMPS.get(source, 0) <= RESUME_ALIAS_MAX_AGE}
+    for source in set(_RESUME_ALIASES) - set(aliases):
+        _RESUME_ALIASES.pop(source, None)
+        _RESUME_ALIAS_TIMESTAMPS.pop(source, None)
+    path = _resume_alias_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {source: {"session_id": target, "updated_at": _RESUME_ALIAS_TIMESTAMPS[source]}
+               for source, target in aliases.items()}
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(payload), encoding="utf-8")
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, path)
+
+
+def _remember_resume_alias(source: str, target: str) -> None:
+    if not source or not target or source == target:
+        return
+    _load_resume_aliases()
+    with _RESUME_ALIASES_LOCK:
+        _RESUME_ALIASES[source] = target
+        _RESUME_ALIAS_TIMESTAMPS[source] = time.time()
+        try:
+            _save_resume_aliases()
+        except OSError as exc:
+            print(f"[resume] alias persistence failed: {exc}", file=sys.stderr, flush=True)
+
+
+def _resolve_resume_alias(session_id: str) -> str:
+    _load_resume_aliases()
+    seen = set()
+    current = session_id
+    while current not in seen:
+        seen.add(current)
+        target = _RESUME_ALIASES.get(current)
+        if not target:
+            break
+        current = target
+    return current
 
 
 def _resume_timeout() -> float:
@@ -1286,7 +1672,12 @@ def _explain_resume_failure(backend: str, result: "subprocess.CompletedProcess[s
     raw = "\n".join(part for part in (text, stderr, stdout if not text or not is_error else "") if part).strip()
     low = raw.lower()
     name = "Claude" if backend == "claude" else "Codex"
-    if "no conversation found" in low or "no saved session" in low or "session not found" in low:
+    if backend == "codex" and _codex_active_writer_conflict(result):
+        message = ("Another Codex process owns this session. Close the standalone session, then "
+                   "reopen it with codex resume --remote unix:// <session-id> and retry.")
+    elif backend == "codex" and "failed to connect to remote app server" in low:
+        message = "Codex shared server is unavailable. Run codex app-server daemon start and retry."
+    elif "no conversation found" in low or "no saved session" in low or "session not found" in low:
         message = f"{name} can't find this conversation's saved transcript. It may have been moved, deleted or cleaned up."
     elif re.search(r"not logged in|please run /login|invalid api key|authentication|unauthorized|\b401\b", low):
         message = f"{name} is not signed in. Open a terminal, run `{backend}` and log in, then try again."
@@ -1294,8 +1685,13 @@ def _explain_resume_failure(backend: str, result: "subprocess.CompletedProcess[s
         message = f"{name} hit a usage or rate limit. Try again later."
     elif re.search(r"prompt is too long|context.{0,20}(too long|exceed|limit)|too many tokens", low):
         message = "This conversation is too long to resume. Start a new session instead."
-    elif "session is running in the background" in low:
-        message = f"{name} is still running this session in the background. Wait for it to finish, then try again."
+    elif backend == "claude" and _claude_background_conflict(result):
+        owner = re.search(r"running in the background \(([0-9a-f]{8})\)", low)
+        if owner:
+            message = (f"Claude still owns this session. Run claude attach {owner[1]} to check for "
+                       "pending work or approvals, then retry when idle.")
+        else:
+            message = "Claude still owns this session. Check claude agents before using claude stop."
     elif re.search(r"project.{0,30}(folder|directory).{0,30}(not found|missing)|no such file or directory", low):
         message = "The session's project folder is missing or unavailable. Restore the folder to resume this session."
     elif re.search(r"command not found|no such file|not found", low) and "conversation" not in low:
@@ -1341,19 +1737,74 @@ def resume_size_info(path: Path) -> dict[str, Any]:
     return {"size_mb": round(size_mb, 1), "large": size_mb > LARGE_SESSION_MB}
 
 
-def resume_host_session(session_id: str, body: str) -> dict[str, str]:
+def resume_host_session(session_id: str, body: str, model: str = "") -> dict[str, Any]:
+    """Resume a native session and attach bounded diagnostics to any failure."""
+    _RESUME_CONTEXT.diagnostics = {}
+    try:
+        return _resume_host_session(session_id, body, model)
+    except Exception as exc:
+        details = getattr(_RESUME_CONTEXT, "diagnostics", {}) or {}
+        detail = (
+            f"transcript_path={details.get('path', '') or '(unresolved)'}; "
+            f"backend={details.get('backend', 'unknown')}; "
+            f"session_id={session_id}; embedded_id={details.get('embedded_id', '')}; "
+            f"filename_id={details.get('filename_id', '')}; "
+            f"parent_thread_id={details.get('parent_thread_id', '')}; "
+            f"forked_from_id={details.get('forked_from_id', '')}; "
+            f"cwd={details.get('cwd', '')}; argv={details.get('argv', [])}; "
+            f"exit_code={details.get('exit_code', 'unknown')}; "
+            f"stderr_tail={details.get('stderr_tail', '')}"
+        )
+        previous = str(getattr(exc, "detail", "") or "")
+        if previous:
+            detail += f"; cli_detail={previous}"
+        try:
+            exc.detail = detail  # type: ignore[attr-defined]
+        except Exception:
+            pass
+        print(f"[resume] failure {detail}", file=sys.stderr, flush=True)
+        raise
+
+
+def _resume_host_session(session_id: str, body: str, model: str = "") -> dict[str, Any]:
     if not body.strip():
         raise ValueError("A message is required")
+    requested_session_id = session_id
+    if _find_session_path_direct(session_id) is None:  # an id with its own transcript is never redirected to a fork
+        session_id = _resolve_resume_alias(session_id)
     resolved = getattr(_RESUME_CONTEXT, "resolved", None)
     found = resolved if resolved else _find_session_path(session_id)
     if not found:
-        raise KeyError(f"Host session not found: {session_id}")
+        raise KeyError(_host_session_not_found(requested_session_id))
     path, backend = found
     summary = _summary(path, backend)
-    if not summary or summary["session_id"] != session_id:
-        raise KeyError(f"Host session not found: {session_id}")
+    filename_id = _filename_session_id(path, backend)
+    if (not summary or summary["session_id"] != session_id) and filename_id != session_id:
+        raise KeyError(_host_session_not_found(requested_session_id))
+    if not summary:
+        if backend == "claude":
+            _messages, cwd, _title = _claude_messages(path)
+        else:
+            _messages, cwd, _title, _embedded_id = _codex_messages(path)
+        summary = {"session_id": session_id, "parent_thread_id": "", "forked_from_id": "",
+                   "project_root": cwd, "available": bool(cwd and Path(cwd).is_dir()),
+                   "agent_type": backend}
+    _RESUME_CONTEXT.diagnostics = {
+        "path": str(path), "backend": backend, "embedded_id": summary.get("session_id", ""),
+        "filename_id": _filename_session_id(path, backend),
+        "parent_thread_id": summary.get("parent_thread_id", ""),
+        "forked_from_id": summary.get("forked_from_id", ""), "cwd": summary.get("project_root", ""),
+        "argv": [], "exit_code": "unknown", "stderr_tail": "",
+    }
     if not summary["available"]:
         raise ValueError("The session's project folder is unavailable")
+    if model:
+        from .runners import validate_choice
+        validate_choice(backend, model)
+    if backend == "claude" and not model:
+        live = _live_claude_turn(path, session_id, body)
+        if live is not None:
+            return live
     executable = shutil.which(backend)
     if not executable:
         raise ValueError(f"{backend.title()} CLI is not installed or available on PATH")
@@ -1374,68 +1825,232 @@ def resume_host_session(session_id: str, body: str) -> dict[str, str]:
             command = [executable, "--resume", session_id, "--print", "--output-format", "stream-json",
                        "--include-partial-messages", "--verbose", body]
     else:
-        command = [executable, "exec", "resume", session_id, "--skip-git-repo-check", "--json", body]
+        command = [executable, "exec", "resume", session_id, "--skip-git-repo-check", "--json",
+                   *_codex_server_args(), "--", body]
+    if model:
+        if backend == "claude":
+            command[1:1] = ["--model", model]
+        else:
+            command[3:3] = ["--model", model]
+    _RESUME_CONTEXT.diagnostics.update(
+        cwd=run_cwd, argv=["[REDACTED]" if arg == body else arg for arg in command]
+    )
     result = _run_resume_cli(command, run_cwd, run_env, session_id)
-    if backend == "claude" and _resume_failed(backend, result) and _claude_background_conflict(result):
-        # A Claude background agent owns the live session. Forking lets the
-        # user continue with the same Claude context without stopping it.
-        command.insert(command.index("--print"), "--fork-session")
+    if backend == "claude" and _release_idle_claude(executable, session_id, result):
         result = _run_resume_cli(command, run_cwd, run_env, session_id)
+    _RESUME_CONTEXT.diagnostics.update(exit_code=result.returncode, stderr_tail=(result.stderr or "")[-300:])
+    return _native_reply(backend, result, session_id, path)
+
+
+def _native_reply(backend, result, session_id, path=None):
     resumed_id = session_id
-    if result.returncode != 0 and backend == "codex" and _codex_active_writer_conflict(result):
-        # The Codex app may still own the source thread's writer lock. Forking
-        # reads its history without competing for that lock and continues in
-        # a new thread that Agent Slack can safely reopen.
-        command = [executable, "exec", "fork", session_id, "--skip-git-repo-check", "--json", body]
-        result = _run_resume_cli(command, run_cwd, run_env, session_id)
-        if result.returncode == 0:
-            resumed_id = _codex_fork_session_id(result.stdout)
-            if not resumed_id:
-                raise ValueError("Codex fork completed but did not return the new session ID")
     if _resume_failed(backend, result):
         message, detail = _explain_resume_failure(backend, result)
         error = ValueError(message)
         error.detail = detail  # type: ignore[attr-defined]
         raise error
-    reply = result.stdout.strip()
+    output = result.stdout or ""
+    reply = ""
+    empty_reply = False
     if backend == "claude":
-        response = next((item for item in reversed(_jsonl_objects(reply)) if item.get("type") == "result"), None)
-        if response is None:
-            response = next((item for item in reversed(_jsonl_objects(reply)) if item.get("result") or item.get("session_id")), None)
+        events = _jsonl_objects(output)
+        if not events and output.strip() and not output.lstrip().startswith(("{", "[")):
+            reply = output.strip()
+        response = next((item for item in reversed(events) if item.get("type") == "result"), None)
+        if response and isinstance(response.get("result"), str):
+            reply = response["result"].strip()
+        if not reply:
+            streamed = []
+            for item in events:
+                if item.get("type") == "stream_event":
+                    delta = (item.get("event") or {}).get("delta") or {}
+                    if delta.get("type") == "text_delta" and delta.get("text"):
+                        streamed.append(str(delta["text"]))
+                elif item.get("type") == "assistant":
+                    text = _text((item.get("message") or {}).get("content"))
+                    if text:
+                        streamed = [text]
+            reply = "".join(streamed).strip()
+        if not reply and path:
+            reply = _last_transcript_assistant(path, backend)
         if response:
-            reply = str(response.get("result") or reply)
             resumed_id = str(response.get("session_id") or session_id)
+        else:
+            resumed_id = next((str(item.get("session_id")) for item in reversed(events)
+                               if item.get("type") == "system" and item.get("session_id")), session_id)
     else:
-        codex_events = _jsonl_objects(reply)
+        codex_events = _jsonl_objects(output)
+        if path is None:
+            resumed_id = next((str(event["thread_id"]) for event in codex_events if event.get("thread_id")), "")
+            if not resumed_id:
+                raise ValueError("Codex did not return a session ID")
+        if not codex_events and output.strip() and not output.lstrip().startswith(("{", "[")):
+            reply = output.strip()
         final_item = next((item.get("item") or {} for item in reversed(codex_events)
                            if item.get("type") == "item.completed" and
                            (item.get("item") or {}).get("type") in {"agent_message", "assistant_message", "message"}), None)
         if final_item:
-            reply = str(final_item.get("text") or _text(final_item.get("content")) or reply)
-    return {"reply": reply, "session_id": resumed_id}
+            reply = str(final_item.get("text") or _text(final_item.get("content")) or "").strip()
+        if not reply:
+            reply = _last_codex_stream_text(codex_events)
+        if not reply and path:
+            reply = _last_transcript_assistant(path, backend)
+    if not reply:
+        reply = "The agent finished without a text reply (it ended on tool calls). Open the transcript to see what it did."
+        empty_reply = True
+    result_data = {"reply": reply, "session_id": resumed_id}
+    if empty_reply:
+        result_data["empty_reply"] = True
+    return result_data
+
+
+def _last_transcript_assistant(path: Path, backend: str) -> str:
+    for key in [key for key in _TRANSCRIPT_CACHE if key.startswith(f"{path}\0")]:
+        _TRANSCRIPT_CACHE.pop(key, None)
+    try:
+        if backend == "claude":
+            messages = _claude_messages(path)[0]
+        else:
+            messages = _codex_messages(path)[0]
+    except (OSError, ValueError):
+        return ""
+    for message in reversed(messages):
+        if message["author_type"] == "user":
+            break
+        if message.get("phase") != "commentary":
+            return message["body"].strip()
+    return ""
+
+
+def _codex_text_delta(event: dict[str, Any]) -> str:
+    item = event.get("item") or {}
+    kind = item.get("type") or event.get("item_type")
+    delta = event.get("delta")
+    if kind not in {None, "agent_message", "assistant_message", "message"} or not isinstance(delta, str):
+        return ""
+    return delta
+
+
+def _last_codex_stream_text(events: list[dict[str, Any]]) -> str:
+    streamed = ""
+    for item in events:
+        if item.get("type") == "item.delta" and item.get("delta"):
+            streamed += _codex_text_delta(item)
+        elif item.get("type") in {"item.updated", "item.completed"}:
+            message = item.get("item") or {}
+            if message.get("type") in {"agent_message", "assistant_message", "message"}:
+                text = str(message.get("text") or _text(message.get("content")) or "").strip()
+                if text:
+                    streamed = text
+    return streamed.strip()
+
+
+def _host_session_not_found(session_id: str) -> str:
+    child_rollouts = []
+    for path, backend, parent_id in _child_files():
+        if parent_id == session_id:
+            child_rollouts.append(path.name)
+    hint = f" (referenced as the parent of child transcript(s): {', '.join(sorted(set(child_rollouts))[:3])})" if child_rollouts else ""
+    return (f"Host session not found: {session_id}{hint}; searched ~/.claude/projects and "
+            "~/.codex/sessions; it may have been cleaned up")
+
+
+def _clear_session_lookup_caches() -> None:
+    _SUMMARY_CACHE.clear()
+    _CHILD_CACHE.clear()
+    _TRANSCRIPT_CACHE.clear()
+    with _CHILD_FILES_LOCK:
+        _CHILD_FILES_CACHE.clear()
 
 
 def _find_session_path(session_id: str) -> tuple[Path, str] | None:
-    files = _session_files()
-    direct = [(path, backend) for path, backend in files
-              if path.stem == session_id or path.stem == f"rollout-{session_id}"]
-    for path, backend in direct:
-        summary = _summary(path, backend)
-        if summary and summary["session_id"] == session_id:
-            return path, backend
-    for path, backend in files:
-        if (path, backend) in direct:
-            continue
-        summary = _summary(path, backend)
-        if summary and summary["session_id"] == session_id:
+    # A session that still has its own transcript always wins; the fork alias only covers ids that no
+    # longer resolve (otherwise an original session would be redirected to an unreadable fork).
+    direct = _find_session_path_direct(session_id)
+    if direct:
+        return direct
+    aliased = _resolve_resume_alias(session_id)
+    return _find_session_path_direct(aliased) if aliased != session_id else None
+
+
+def _find_session_path_direct(session_id: str) -> tuple[Path, str] | None:
+    for attempt in range(2):
+        if attempt:
+            _clear_session_lookup_caches()
+        files = _session_files()
+        child_paths = {str(path) for path, _, _ in _child_files()}
+        candidates: list[tuple[Path, str, dict[str, Any] | None]] = []
+        for path, backend in files:
+            if str(path) in child_paths:
+                continue
+            if backend == "claude" and any("claude-mem-observer-sessions" in part or part == "observer-sessions"
+                                            for part in path.parts):
+                continue
+            filename_id = _filename_session_id(path, backend)
+            summary = _summary(path, backend)
+            if backend == "claude" and summary is None and filename_id == session_id:
+                try:
+                    _messages, cwd, _title = _claude_messages(path)
+                except (OSError, ValueError):
+                    cwd = ""
+                if "/.claude-mem/observer-sessions" in cwd:
+                    continue
+            if filename_id == session_id or (summary and summary.get("session_id") == session_id):
+                candidates.append((path, backend, summary))
+        if candidates:
+            path, backend, _summary_data = _preferred_session_path(candidates, session_id)
             return path, backend
     return None
 
 
-def start_host_session_resume(session_id: str, body: str, on_finished=None, request_id: str | None = None) -> dict[str, str]:
+def _remember_turn(session_id: str, state: dict[str, Any]) -> None:
+    # A slow or suspended client may ask for the previous turn after a new one starts.
+    key = (session_id, state["request_id"])
+    _RESUME_RECEIPTS[key] = {k: state[k] for k in (
+        "session_id", "request_id", "status", "error", "detail", "finished_at", "model"
+    ) if k in state}
+    if state.get("reply"):
+        _RESUME_RECEIPTS[key]["reply"] = state["reply"][-16000:]
+    while len(_RESUME_RECEIPTS) > 256:
+        del _RESUME_RECEIPTS[next(iter(_RESUME_RECEIPTS))]
+
+
+def _cancel_waiting_turns(session_id: str) -> None:
+    for item in _RESUME_QUEUES.pop(session_id, []):
+        _remember_turn(session_id, {"session_id": session_id, "request_id": item["request_id"],
+                                    "status": "cancelled", "finished_at": time.time()})
+
+
+def start_native_session(directory, provider, body, *, model="", request_id="", source="local"):
+    # Claude accepts a caller-supplied UUID. Codex announces its thread ID on stdout.
+    sid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"agent-slack:{source}:{directory}:{provider}:{request_id}")) if request_id else str(uuid.uuid4())
+    return start_host_session_resume(sid, body, request_id=request_id, source=source,
+                                     model=model, new_session=(directory, provider))
+
+
+def _launch_native_session(sid, directory, provider, body, model):
+    executable = shutil.which(provider)
+    if not executable:
+        raise ValueError(f"{provider} CLI unavailable")
+    selection = ["--model", model] if model else []
+    if provider == "codex":
+        command = [executable, "exec", "--skip-git-repo-check", "--json", *_codex_server_args(),
+                   *selection, "--", body]
+    else:
+        command = [executable, "--session-id", sid, "--print", "--output-format", "stream-json",
+                   "--include-partial-messages", "--verbose", *selection, "--", body]
+    result = _run_resume_cli(command, directory, None, sid)
+    return _native_reply(provider, result, sid)
+
+
+def start_host_session_resume(session_id: str, body: str, on_finished=None, request_id: str | None = None,
+                              source: str | None = None, *, queue_if_busy: bool = False,
+                              model: str = "", new_session: tuple[str, str] | None = None) -> dict[str, str]:
     """Start a native CLI resume without holding the HTTP request open."""
     if not body.strip():
         raise ValueError("A message is required")
+    if model and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}", model):
+        raise ValueError("Invalid model identifier")
     # Resolve and inspect the transcript in the worker. Doing that in this HTTP
     # handler made the Send action wait on filesystem scans before the CLI even
     # started, especially when the provider has many saved sessions.
@@ -1444,32 +2059,68 @@ def start_host_session_resume(session_id: str, body: str, on_finished=None, requ
     token = uuid.uuid4().hex
     started = time.time()
     with _RESUME_LOCK:
+        session_id = _STARTING_THREADS.get(session_id, session_id)
         current = _RESUMES.get(session_id)
+        if current and request_id and current.get("request_id") == request_id:
+            return {"status": current["status"], "session_id": session_id, "request_id": request_id}
+        if request_id:
+            receipt = _RESUME_RECEIPTS.get((session_id, request_id))
+            if receipt:
+                return {"status": receipt["status"], "session_id": session_id, "request_id": request_id}
         if current and current["status"] == "running":
-            raise ValueError("A resume is already running for this session")
+            if not queue_if_busy or not request_id:
+                raise ValueError("A resume is already running for this session")
+            waiting = _RESUME_QUEUES.setdefault(session_id, [])
+            if not any(item["request_id"] == request_id for item in waiting):
+                if len(waiting) >= 50:
+                    raise ValueError("This session already has 50 queued messages")
+                waiting.append(dict(body=body, request_id=request_id, on_finished=on_finished, source=source, model=model))
+            return {"status": "queued", "session_id": session_id, "request_id": request_id}
+        if current and current.get("request_id"):
+            _remember_turn(session_id, current)
         _RESUME_ACTIVE_TOKEN[session_id] = token
         _RESUMES[session_id] = {"status": "running", "started_at": started, "token": token,
                                 "_path": str(path or ""), "request_id": str(request_id or uuid.uuid4().hex),
+                                "source": str(source or "local")[:32], "model": model, "launching": bool(new_session),
                                 "events": [], "next": 0, "partial_text": "", "session_id": session_id, **info}
-    print(f"[resume] start {session_id[:8]} backend={backend} size={info['size_mb']}MB", file=sys.stderr, flush=True)
-
     def run() -> None:
+        nonlocal path, backend
+        job_info = dict(info)
         try:
             _RESUME_CONTEXT.token = token
-            result = resume_host_session(session_id, body)
-            if result.get("session_id") and result["session_id"] != session_id:
+            found = None if new_session else _find_session_path(session_id)
+            if new_session:
+                backend = new_session[1]
+            if found:
+                path, backend = found
+                resume_info = resume_size_info(path)
+                job_info = resume_info
+                _RESUME_CONTEXT.resolved = found
                 with _RESUME_LOCK:
-                    _RESUME_ALIASES[session_id] = str(result["session_id"])
+                    if (_RESUMES.get(session_id) or {}).get("token") == token:
+                        _RESUMES[session_id].update(_path=str(path), backend=backend, **resume_info)
+            print(f"[resume] start {session_id[:8]} backend={backend} size={job_info['size_mb']}MB",
+                  file=sys.stderr, flush=True)
+            if new_session:
+                result = _launch_native_session(session_id, *new_session, body, model)
+            elif model:
+                result = resume_host_session(session_id, body, model=model)
+            else:
+                result = resume_host_session(session_id, body)
+            if result.get("session_id") and result["session_id"] != session_id:
+                _remember_resume_alias(session_id, str(result["session_id"]))
             state = {"status": "completed", **result}
         except Exception as exc:  # surfaced to the browser by polling the job
             if str(exc) == "Cancelled" or (session_id, token) in _RESUME_CANCELLED:
                 state = {"status": "cancelled"}
             else:
-                state = {"status": "failed", "error": str(exc), "detail": str(getattr(exc, "detail", "") or str(exc))[-300:]}
+                state = {"status": "failed", "error": str(exc), "detail": str(getattr(exc, "detail", "") or str(exc))[:2000]}
         finally:
             if getattr(_RESUME_CONTEXT, "token", None) == token:
                 del _RESUME_CONTEXT.token
-        state.update(started_at=started, finished_at=time.time(), token=token, **info)
+            if hasattr(_RESUME_CONTEXT, "resolved"):
+                del _RESUME_CONTEXT.resolved
+        state.update(started_at=started, finished_at=time.time(), token=token, **job_info)
         with _RESUME_LOCK:
             # A cancelled job may already have been replaced by a newer resume: never overwrite that one,
             # and never clear the newer job's cancel flag.
@@ -1481,11 +2132,30 @@ def start_host_session_resume(session_id: str, body: str, on_finished=None, requ
                 if state.get("session_id") == session_id and previous.get("session_id") != session_id:
                     merged["session_id"] = previous["session_id"]
                 _RESUMES[session_id] = merged
+                target = session_id
+                if new_session:
+                    target = merged.get("session_id") or session_id
+                    _STARTING_THREADS.pop(target, None)
+                    merged.pop("launching", None)
+                    merged["created"] = True
+                    if target != session_id:
+                        _RESUMES[target] = merged
+                waiting = _RESUME_QUEUES.get(session_id)
+                if waiting:
+                    if merged["status"] != "completed" or merged.get("session_id") != target:
+                        # Never silently replay follow-ups after a failed or redirected turn.
+                        _cancel_waiting_turns(session_id)
+                    else:
+                        following = waiting.pop(0)
+                        _RESUME_QUEUES.pop(session_id)
+                        if waiting:
+                            _RESUME_QUEUES[target] = waiting
+                        start_host_session_resume(target, **following)
             if _RESUME_ACTIVE_TOKEN.get(session_id) == token:
                 _RESUME_ACTIVE_TOKEN.pop(session_id, None)
             _RESUME_CANCELLED.discard((session_id, token))
         outcome = state.get("error") or (str(state.get("reply") or "ok")[:160] if state["status"] == "completed" else state["status"])
-        print(f"[resume] end {session_id[:8]} backend={backend} size={info['size_mb']}MB {state['status']} "
+        print(f"[resume] end {session_id[:8]} backend={backend} size={job_info['size_mb']}MB {state['status']} "
               f"in {time.time() - started:.1f}s: {outcome}", file=sys.stderr, flush=True)
         if on_finished and state["status"] != "cancelled":
             try:
@@ -1506,11 +2176,14 @@ _STOPPED_AT: dict[str, float] = {}
 def cancel_host_session_resume(session_id: str) -> dict[str, str]:
     """Stop a running resume (kills the CLI and its children) and free the session for a new one."""
     with _RESUME_LOCK:
+        session_id = _STARTING_THREADS.get(session_id, session_id)
         state = _RESUMES.get(session_id)
         if not state or state.get("status") != "running":
             raise LookupError("No resume is running for this session")
         token = str(state.get("token") or "")
         _RESUME_CANCELLED.add((session_id, token))
+        _STARTING_THREADS.pop(state.get("session_id"), None)
+        _cancel_waiting_turns(session_id)
         proc = _RESUME_PROCS.get(session_id)
         _RESUMES[session_id] = {**state, "status": "cancelled", "finished_at": time.time()}
     stopped_ids = {session_id, str(state.get("session_id") or "")} - {""}
@@ -1523,9 +2196,19 @@ def cancel_host_session_resume(session_id: str) -> dict[str, str]:
     return {"status": "cancelled", "session_id": session_id}
 
 
-def host_session_resume_status(session_id: str, after: int = -1) -> dict[str, Any]:
+def host_session_resume_status(session_id: str, after: int = -1, request_id: str = "") -> dict[str, Any]:
     with _RESUME_LOCK:
+        session_id = _STARTING_THREADS.get(session_id, session_id)
         state = dict(_RESUMES.get(session_id) or {"status": "unknown"})
+        if request_id and state.get("request_id") != request_id and state.get("created") and state.get("session_id") in _RESUMES:
+            session_id = state["session_id"]
+            state = dict(_RESUMES[session_id])
+        if request_id and state.get("request_id") != request_id:
+            receipt = _RESUME_RECEIPTS.get((session_id, request_id))
+            if receipt:
+                return dict(receipt)
+            if any(item["request_id"] == request_id for item in _RESUME_QUEUES.get(session_id, [])):
+                return {"status": "queued", "session_id": session_id, "request_id": request_id}
         aliases = dict(_RESUME_ALIASES)
     events = state.get("events") or []
     state["events"] = [event for event in events if int(event.get("i", -1)) > after]

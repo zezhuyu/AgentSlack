@@ -13,6 +13,10 @@ from agent_slack import host_sessions
 @pytest.fixture(autouse=True)
 def isolate_provider_roots(tmp_path, monkeypatch):
     monkeypatch.setattr(host_sessions, "_roots", lambda: (tmp_path / "claude-root", tmp_path / "codex-root"))
+    monkeypatch.setattr(host_sessions, "_resume_alias_path", lambda: tmp_path / "aliases.json")
+    host_sessions._RESUME_ALIASES.clear()
+    host_sessions._RESUME_ALIAS_TIMESTAMPS.clear()
+    host_sessions._RESUME_ALIASES_LOADED = False
 
 
 def _write_jsonl(path: Path, rows: list[dict]) -> Path:
@@ -29,10 +33,10 @@ def _claude_row(role: str, content: str, *, message_id: str = "", **extra) -> di
     return {"type": role, "cwd": "/tmp/project", "message": message, **extra}
 
 
-def test_claude_messages_keep_only_last_assistant_message_in_each_turn(tmp_path: Path) -> None:
+def test_claude_messages_keep_updates_and_group_text_by_message(tmp_path: Path) -> None:
     transcript = _write_jsonl(tmp_path / "claude.jsonl", [
         _claude_row("user", "first prompt"),
-        _claude_row("assistant", "thinking", message_id="intermediate"),
+        _claude_row("assistant", "Checking inputs", message_id="intermediate"),
         {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "name": "x"}]}},
         {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "content": "ignored"}]}},
         _claude_row("assistant", "answer part one", message_id="final"),
@@ -46,26 +50,74 @@ def test_claude_messages_keep_only_last_assistant_message_in_each_turn(tmp_path:
     messages, cwd, title = host_sessions._claude_messages(transcript)
 
     assert [(item["author_type"], item["body"]) for item in messages] == [
-        ("user", "first prompt"), ("assistant", "answer part one\n\nanswer part two"),
-        ("user", "second prompt"), ("assistant", "last answer"),
+        ("user", "first prompt"), ("assistant", "Checking inputs"), ("assistant", "answer part one\n\nanswer part two"),
+        ("user", "second prompt"), ("assistant", "old answer"), ("assistant", "last answer"),
     ]
     assert cwd == "/tmp/project"
     assert title == "first prompt"
 
 
-def test_codex_messages_keep_only_final_answer_per_turn(tmp_path: Path) -> None:
+def test_codex_messages_keep_commentary_and_final_answer_once(tmp_path: Path) -> None:
     transcript = _write_jsonl(tmp_path / "rollout-codex-id.jsonl", [
         {"type": "session_meta", "payload": {"id": "codex-id", "cwd": "/tmp/project"}},
         {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "prompt"}},
-        {"type": "response_item", "payload": {"type": "message", "role": "assistant", "phase": "commentary", "content": "thinking"}},
+        {"type": "response_item", "payload": {"type": "message", "role": "assistant", "phase": "commentary", "content": [{"type": "output_text", "text": "Checking inputs"}]}},
+        {"type": "event_msg", "payload": {"type": "agent_message", "message": "Checking inputs"}},
+        {"type": "response_item", "payload": {"type": "reasoning", "content": "private"}},
+        {"type": "response_item", "payload": {"type": "function_call_output", "output": "command output"}},
         {"type": "response_item", "payload": {"type": "message", "role": "assistant", "phase": "final_answer", "content": "answer"}},
     ])
 
     messages, cwd, title, session_id = host_sessions._codex_messages(transcript)
 
     assert [(item["author_type"], item["body"]) for item in messages] == [
-        ("user", "prompt"), ("assistant", "answer")]
+        ("user", "prompt"), ("assistant", "Checking inputs"), ("assistant", "answer")]
     assert (cwd, title, session_id) == ("/tmp/project", "prompt", "codex-id")
+
+
+def test_host_transcript_messages_strip_injected_context_and_render_slash_commands(tmp_path: Path) -> None:
+    transcript = _write_jsonl(tmp_path / "wrapped.jsonl", [
+        _claude_row("user", "# AGENTS.md instructions for /repo\nInjected rules"),
+        _claude_row("user", "<command-name>/help</command-name><command-args>sessions</command-args>"),
+        _claude_row("assistant", "Visible answer<system-reminder>private hook context</system-reminder>"),
+        _claude_row("user", "Please continue<claude-mem-context>private memory</claude-mem-context>"),
+        _claude_row("assistant", "Done"),
+    ])
+
+    messages, *_ = host_sessions._claude_messages(transcript)
+
+    assert [(item["author_type"], item["body"]) for item in messages] == [
+        ("user", "/help sessions"),
+        ("assistant", "Visible answer"),
+        ("user", "Please continue"),
+        ("assistant", "Done"),
+    ]
+
+
+def test_host_progress_omits_injected_context_from_commentary(tmp_path: Path) -> None:
+    transcript = _write_jsonl(tmp_path / "progress.jsonl", [
+        _claude_row("user", "continue"),
+        _claude_row("assistant", "<system-reminder>hook payload</system-reminder>"),
+        _claude_row("assistant", "Real progress update"),
+    ])
+
+    progress = host_sessions._progress(transcript, "claude")
+
+    assert [item["label"] for item in progress] == ["Real progress update"]
+
+
+def test_codex_progress_omits_claude_memory_injection(tmp_path: Path) -> None:
+    transcript = _write_jsonl(tmp_path / "codex-progress.jsonl", [
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "continue"}},
+        {"type": "response_item", "payload": {"type": "message", "role": "assistant", "phase": "commentary",
+                                                  "content": "Context from claude-mem: private injected notes"}},
+        {"type": "response_item", "payload": {"type": "message", "role": "assistant", "phase": "commentary",
+                                                  "content": "Checking the requested implementation"}},
+    ])
+
+    progress = host_sessions._progress(transcript, "codex")
+
+    assert [item["label"] for item in progress] == ["Checking the requested implementation"]
 
 
 def test_transcript_row_cache_handles_append_rewrite_truncate_and_large_boundary_row(tmp_path: Path) -> None:
@@ -242,6 +294,7 @@ def test_resume_stub_cli_streams_events_and_keeps_them_in_final_status(tmp_path:
 
     started = host_sessions.start_host_session_resume(session_id, "new prompt", request_id="client-request")
     assert started["request_id"] == "client-request"
+    assert host_sessions.start_host_session_resume(session_id, "new prompt", request_id="client-request") == started
     deadline = time.monotonic() + 2
     observed_early_id = False
     while time.monotonic() < deadline:
@@ -266,6 +319,110 @@ def test_resume_stub_cli_streams_events_and_keeps_them_in_final_status(tmp_path:
     assert host_sessions.host_session_resume_status(session_id, after=0)["events"] == [status["events"][1]]
     host_sessions._RESUMES.pop(session_id, None)
     host_sessions._RESUME_ALIASES.pop(session_id, None)
+
+
+def test_claude_empty_result_uses_last_transcript_assistant_and_never_raw_json(tmp_path: Path, monkeypatch) -> None:
+    session_id = "empty-result"
+    transcript = _write_jsonl(tmp_path / f"{session_id}.jsonl", [
+        _claude_row("user", "previous"), _claude_row("assistant", "last assistant text", message_id="final"),
+    ])
+    monkeypatch.setattr(host_sessions, "_find_session_path", lambda _sid: (transcript, "claude"))
+    monkeypatch.setattr(host_sessions, "_summary", lambda *_args: {
+        "session_id": session_id, "available": True, "project_root": str(tmp_path),
+    })
+    monkeypatch.setattr(host_sessions.shutil, "which", lambda _name: "/usr/bin/claude")
+    monkeypatch.setattr(host_sessions, "_run_resume_cli", lambda *_args: _done(0,
+        '{"type":"system","subtype":"hook_started","hook_name":"SessionStart"}\n'
+        '{"type":"result","result":""}\n', ""))
+
+    result = host_sessions.resume_host_session(session_id, "continue")
+
+    assert result == {"reply": "last assistant text", "session_id": session_id}
+    assert "hook_started" not in result["reply"]
+
+
+@pytest.mark.parametrize("backend,output", [
+    ("claude", '{"type":"system","subtype":"hook_started"}\n{"type":"result","result":""}\n'),
+    ("codex", '{"type":"event_msg","payload":{"type":"hook_started"}}\n{"type":"thread.started","thread_id":"x"}\n'),
+])
+def test_hook_only_and_empty_result_returns_friendly_empty_reply(tmp_path: Path, monkeypatch, backend, output) -> None:
+    session_id = f"no-text-{backend}"
+    if backend == "claude":
+        transcript = _write_jsonl(tmp_path / f"{session_id}.jsonl", [_claude_row("user", "prompt")])
+    else:
+        transcript = _write_jsonl(tmp_path / f"rollout-{session_id}.jsonl", [
+            {"type": "session_meta", "payload": {"id": session_id, "cwd": str(tmp_path)}},
+            {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "prompt"}},
+        ])
+    monkeypatch.setattr(host_sessions, "_find_session_path", lambda _sid: (transcript, backend))
+    monkeypatch.setattr(host_sessions, "_summary", lambda *_args: {
+        "session_id": session_id, "available": True, "project_root": str(tmp_path),
+    })
+    cli = tmp_path / f"{backend}-hook-stub"
+    events = output.splitlines()
+    cli.write_text("#!" + sys.executable + "\nimport json\n"
+                   f"events = {events!r}\n"
+                   "for event in events: print(event, flush=True)\n", encoding="utf-8")
+    cli.chmod(0o755)
+    monkeypatch.setattr(host_sessions.shutil, "which", lambda _name: str(cli))
+
+    result = host_sessions.resume_host_session(session_id, "continue")
+
+    assert result["empty_reply"] is True
+    assert result["reply"] == "The agent finished without a text reply (it ended on tool calls). Open the transcript to see what it did."
+    assert "{\"type\"" not in result["reply"]
+
+
+def test_resume_alias_is_persisted_and_loaded_after_restart(tmp_path: Path, monkeypatch) -> None:
+    alias_file = tmp_path / "aliases.json"
+    monkeypatch.setattr(host_sessions, "_resume_alias_path", lambda: alias_file)
+    host_sessions._RESUME_ALIASES.clear()
+    host_sessions._RESUME_ALIAS_TIMESTAMPS.clear()
+    host_sessions._RESUME_ALIASES_LOADED = False
+
+    host_sessions._remember_resume_alias("old-fork", "new-fork")
+    host_sessions._RESUME_ALIASES.clear()
+    host_sessions._RESUME_ALIAS_TIMESTAMPS.clear()
+    host_sessions._RESUME_ALIASES_LOADED = False
+
+    assert host_sessions._resolve_resume_alias("old-fork") == "new-fork"
+    assert alias_file.exists()
+    assert alias_file.stat().st_mode & 0o777 == 0o600
+
+
+def test_resume_alias_loader_prunes_entries_older_than_thirty_days(tmp_path: Path, monkeypatch) -> None:
+    alias_file = tmp_path / "aliases.json"
+    monkeypatch.setattr(host_sessions, "_resume_alias_path", lambda: alias_file)
+    alias_file.write_text(json.dumps({
+        "fresh": {"session_id": "current", "updated_at": time.time()},
+        "stale": {"session_id": "expired", "updated_at": time.time() - host_sessions.RESUME_ALIAS_MAX_AGE - 1},
+    }), encoding="utf-8")
+    host_sessions._RESUME_ALIASES.clear()
+    host_sessions._RESUME_ALIAS_TIMESTAMPS.clear()
+    host_sessions._RESUME_ALIASES_LOADED = False
+
+    assert host_sessions._resolve_resume_alias("fresh") == "current"
+    assert host_sessions._resolve_resume_alias("stale") == "stale"
+    assert set(json.loads(alias_file.read_text(encoding="utf-8"))) == {"fresh"}
+
+
+def test_find_session_path_rescans_after_stale_file_cache(tmp_path: Path, monkeypatch) -> None:
+    transcript = _write_jsonl(tmp_path / "project" / "rescan.jsonl", [_claude_row("user", "prompt")])
+    calls = []
+    monkeypatch.setattr(host_sessions, "_session_files", lambda: calls.append(1) or ([] if len(calls) == 1 else [(transcript, "claude")]))
+    host_sessions._SUMMARY_CACHE["stale"] = (0, 0, None)
+
+    assert host_sessions._find_session_path("rescan") == (transcript, "claude")
+    assert len(calls) >= 3
+
+
+@pytest.mark.parametrize("embedded_id,summary_none", [("different-id", False), (None, True)])
+def test_find_session_path_accepts_filename_id_without_summary_match(tmp_path: Path, monkeypatch, embedded_id, summary_none) -> None:
+    transcript = _write_jsonl(tmp_path / "project" / "filename-id.jsonl", [_claude_row("user", "prompt")])
+    monkeypatch.setattr(host_sessions, "_session_files", lambda: [(transcript, "claude")])
+    monkeypatch.setattr(host_sessions, "_summary", lambda *_args: None if summary_none else {"session_id": embedded_id})
+
+    assert host_sessions._find_session_path("filename-id") == (transcript, "claude")
 
 
 def test_get_host_session_resolves_fork_alias(tmp_path: Path, monkeypatch) -> None:
@@ -414,7 +571,7 @@ def test_resumes_on_different_sessions_run_concurrently(monkeypatch) -> None:
     host_sessions._RESUMES.clear()
 
 
-def test_running_claude_background_session_resumes_as_a_fork(tmp_path: Path, monkeypatch) -> None:
+def test_running_claude_background_session_does_not_silently_fork(tmp_path: Path, monkeypatch) -> None:
     transcript = tmp_path / "session.jsonl"
     transcript.touch()
     summary = {
@@ -430,26 +587,12 @@ def test_running_claude_background_session_resumes_as_a_fork(tmp_path: Path, mon
 
     def run(command, **_kwargs):
         calls.append(command)
-        if len(calls) == 1:
-            return SimpleNamespace(
-                returncode=1,
-                stdout="",
-                stderr='{"error":"Error: That session is running in the background (02c715f2). Run `claude attach 02c715f2` to open it."}',
-            )
-        return SimpleNamespace(
-            returncode=0,
-            stdout='{"type":"result","result":"Continued safely","session_id":"forked-session"}',
-            stderr="",
-        )
+        return SimpleNamespace(returncode=1, stdout="", stderr="That session is running in the background")
 
-    monkeypatch.setattr(host_sessions, "_run_resume_cli", lambda command, cwd, env, session_id: run(command))
-
-    result = host_sessions.resume_host_session("source-session", "Continue the work")
-
-    assert result == {"reply": "Continued safely", "session_id": "forked-session"}
-    assert calls[0][calls[0].index("--resume") + 1] == "source-session"
-    assert "--fork-session" in calls[1]
-    assert "--resume" in calls[1]
+    monkeypatch.setattr(host_sessions, "_run_resume_cli", lambda command, *_: run(command))
+    with pytest.raises(ValueError, match="claude stop"):
+        host_sessions.resume_host_session("source-session", "Continue the work")
+    assert len(calls) == 1 and "--fork-session" not in calls[0]
 
 
 def test_codex_session_resumes_with_codex(tmp_path: Path, monkeypatch) -> None:
@@ -477,6 +620,16 @@ def test_codex_session_resumes_with_codex(tmp_path: Path, monkeypatch) -> None:
     assert result == {"reply": "Continued", "session_id": "codex-session"}
     assert calls[0][:3] == ["/usr/bin/codex", "exec", "resume"]
     assert "--json" in calls[0]
+    assert "--remote" not in calls[0]
+    monkeypatch.setattr(Path, "is_socket", lambda path: path.name == "app-server-control.sock")
+    host_sessions.resume_host_session("codex-session", "--help")
+    assert calls[-1][-4:] == ["--remote", "unix://", "--", "--help"]
+    monkeypatch.setattr(host_sessions, "_run_resume_cli", lambda command, *_: (
+        calls.append(command) or _done(1, "", "thread already has an active writer")))
+    with pytest.raises(ValueError, match="codex resume"):
+        host_sessions.resume_host_session("codex-session", "continue")
+    assert len(calls) == 3 and "fork" not in calls[-1]
+
 
 
 def test_progress_is_bounded_and_disappears_after_final(tmp_path: Path) -> None:
@@ -489,7 +642,7 @@ def test_progress_is_bounded_and_disappears_after_final(tmp_path: Path) -> None:
     ])
     steps = host_sessions._progress(transcript, "claude")
     assert [step["kind"] for step in steps] == ["tool", "thinking"]
-    assert steps[0]["label"] == "Bash: git status"
+    assert steps[0]["label"] == "Check Git status"
     assert all(len(step["label"]) <= 120 for step in steps)
     with transcript.open("a") as output:
         output.write(json.dumps(_claude_row("assistant", "done", message_id="answer", message_extra={"stop_reason": "end_turn"})) + "\n")
@@ -506,7 +659,7 @@ def test_codex_progress_uses_safe_tool_and_commentary_labels(tmp_path: Path) -> 
     ])
     progress = host_sessions._progress(transcript, "codex")
     assert [step["kind"] for step in progress] == ["tool", "commentary"]
-    assert progress[0]["label"] == "exec_command"
+    assert progress[0]["label"] == "Check Git status"
     assert progress[0]["state"] == "done"
     assert all(len(step["label"]) <= 120 for step in progress)
 
@@ -819,6 +972,191 @@ def test_codex_subagent_filename_keeps_parent_resumable_when_meta_repeats_parent
     assert host_sessions.is_subagent_session("child") is True
 
 
+def test_codex_summary_uses_first_session_meta_and_keeps_parent_ids(tmp_path: Path) -> None:
+    transcript = _write_jsonl(tmp_path / "rollout-child.jsonl", [
+        {"type": "session_meta", "payload": {"id": "child", "cwd": str(tmp_path),
+                                                  "thread_source": "subagent", "parent_thread_id": "parent"}},
+        {"type": "session_meta", "payload": {"id": "parent", "cwd": "/wrong/project",
+                                                  "forked_from_id": "grandparent"}},
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "child prompt"}},
+    ])
+    host_sessions._SUMMARY_CACHE.clear()
+
+    summary = host_sessions._summary(transcript, "codex")
+
+    assert summary["session_id"] == "child"
+    assert summary["project_root"] == str(tmp_path)
+    assert summary["parent_thread_id"] == "parent"
+    assert summary["forked_from_id"] == ""
+
+
+def test_codex_duplicate_ids_are_deduped_and_resolved_by_filename_then_mtime(tmp_path: Path, monkeypatch) -> None:
+    codex_root = tmp_path / "codex"
+    exact_root = tmp_path / "exact-project"
+    newer_root = tmp_path / "newer-project"
+    exact_root.mkdir()
+    newer_root.mkdir()
+    session_id = "thread-id"
+    exact = _write_jsonl(codex_root / "2026" / "11" / "27" / f"rollout-{session_id}.jsonl", [
+        {"type": "session_meta", "payload": {"id": session_id, "cwd": str(exact_root)}},
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "canonical"}},
+    ])
+    continuation = _write_jsonl(codex_root / "2026" / "11" / "27" / "rollout-other-id.jsonl", [
+        {"type": "session_meta", "payload": {"id": session_id, "cwd": str(newer_root)}},
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "continuation"}},
+    ])
+    os.utime(continuation, (time.time() + 5, time.time() + 5))
+    monkeypatch.setattr(host_sessions, "_roots", lambda: (tmp_path / "claude", codex_root))
+    host_sessions._SUMMARY_CACHE.clear()
+    host_sessions._CHILD_CACHE.clear()
+    host_sessions._CHILD_FILES_CACHE.clear()
+
+    listed = host_sessions.list_host_sessions()
+    detail = host_sessions.get_host_session(session_id)
+    resolved = host_sessions._find_session_path(session_id)
+
+    assert [item["session_id"] for item in listed].count(session_id) == 1
+    assert detail["messages"][0]["body"] == "canonical"
+    assert resolved == (exact, "codex")
+
+
+def test_codex_id_falls_back_to_filename_and_duplicate_resolution_uses_newest(tmp_path: Path, monkeypatch) -> None:
+    codex_root = tmp_path / "codex"
+    fallback = _write_jsonl(codex_root / "2026" / "11" / "27" / "rollout-fallback-id.jsonl", [
+        {"type": "session_meta", "payload": {"cwd": str(tmp_path)}},
+        {"type": "session_meta", "payload": {"id": "later-id", "cwd": str(tmp_path)}},
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "fallback"}},
+    ])
+    older = _write_jsonl(codex_root / "2026" / "11" / "27" / "rollout-old-alias.jsonl", [
+        {"type": "session_meta", "payload": {"id": "shared-id", "cwd": str(tmp_path)}},
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "older"}},
+    ])
+    newer = _write_jsonl(codex_root / "2026" / "11" / "27" / "rollout-new-alias.jsonl", [
+        {"type": "session_meta", "payload": {"id": "shared-id", "cwd": str(tmp_path)}},
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "newer"}},
+    ])
+    os.utime(older, (time.time() - 5, time.time() - 5))
+    os.utime(newer, (time.time() + 5, time.time() + 5))
+    monkeypatch.setattr(host_sessions, "_roots", lambda: (tmp_path / "claude", codex_root))
+    host_sessions._SUMMARY_CACHE.clear()
+    host_sessions._CHILD_FILES_CACHE.clear()
+
+    assert host_sessions._summary(fallback, "codex")["session_id"] == "fallback-id"
+    assert host_sessions._find_session_path("shared-id") == (newer, "codex")
+
+
+def test_codex_resume_uses_deterministically_selected_transcript(tmp_path: Path, monkeypatch, capsys) -> None:
+    codex_root = tmp_path / "codex"
+    exact_root = tmp_path / "exact-project"
+    continuation_root = tmp_path / "continuation-project"
+    exact_root.mkdir()
+    continuation_root.mkdir()
+    session_id = "resume-thread"
+    exact = _write_jsonl(codex_root / "2026" / "11" / "27" / f"rollout-{session_id}.jsonl", [
+        {"type": "session_meta", "payload": {"id": session_id, "cwd": str(exact_root)}},
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "exact"}},
+    ])
+    continuation = _write_jsonl(codex_root / "2026" / "11" / "27" / "rollout-continuation.jsonl", [
+        {"type": "session_meta", "payload": {"id": session_id, "cwd": str(continuation_root)}},
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "newer"}},
+    ])
+    os.utime(continuation, (time.time() + 5, time.time() + 5))
+    monkeypatch.setattr(host_sessions, "_roots", lambda: (tmp_path / "claude", codex_root))
+    monkeypatch.setattr(host_sessions.shutil, "which", lambda _name: "/usr/bin/codex")
+    calls = []
+    monkeypatch.setattr(host_sessions, "_run_resume_cli", lambda command, cwd, *_args: (
+        calls.append((command, cwd)) or _done(0, "Continued", "")
+    ))
+    host_sessions._SUMMARY_CACHE.clear()
+    host_sessions._CHILD_FILES_CACHE.clear()
+
+    host_sessions._RESUMES.pop(session_id, None)
+    host_sessions.start_host_session_resume(session_id, "continue")
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline and host_sessions.host_session_resume_status(session_id)["status"] == "running":
+        time.sleep(0.01)
+    status = host_sessions.host_session_resume_status(session_id)
+    assert status["status"] == "completed"
+    assert status["reply"] == "Continued"
+    assert host_sessions._RESUMES[session_id]["_path"] == str(exact)
+    assert calls[0][1] == str(exact_root)
+    log = capsys.readouterr().err
+    assert "[resume] start resume-t backend=codex size=" in log
+    assert "[resume] end resume-t backend=codex size=" in log
+
+
+def test_codex_resume_failure_includes_redacted_resolution_diagnostics(tmp_path: Path, monkeypatch, capsys) -> None:
+    session_id = "failed-thread"
+    transcript = _write_jsonl(tmp_path / f"rollout-{session_id}.jsonl", [
+        {"type": "session_meta", "payload": {"id": session_id, "cwd": str(tmp_path),
+                                                  "parent_thread_id": "parent", "forked_from_id": "origin"}},
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "original"}},
+    ])
+    monkeypatch.setattr(host_sessions, "_session_files", lambda: [(transcript, "codex")])
+    monkeypatch.setattr(host_sessions.shutil, "which", lambda _name: "/usr/bin/codex")
+    monkeypatch.setattr(host_sessions, "_run_resume_cli", lambda *_args: _done(7, "", "Codex failed safely"))
+    host_sessions._SUMMARY_CACHE.clear()
+
+    with pytest.raises(ValueError, match="Codex failed safely") as caught:
+        host_sessions.resume_host_session(session_id, "private prompt")
+
+    detail = caught.value.detail
+    assert f"transcript_path={transcript}" in detail
+    assert "backend=codex" in detail and f"session_id={session_id}" in detail
+    assert "embedded_id=failed-thread" in detail and "filename_id=failed-thread" in detail
+    assert "parent_thread_id=parent" in detail and "forked_from_id=origin" in detail
+    assert f"cwd={tmp_path}" in detail and 'argv=[\'/usr/bin/codex\', ' in detail
+    assert "[REDACTED]" in detail and "exit_code=7" in detail and "stderr_tail=Codex failed safely" in detail
+    assert "private prompt" not in detail
+    assert "[resume] failure" in capsys.readouterr().err
+
+
+def test_missing_parent_error_hints_at_child_transcript(tmp_path: Path, monkeypatch) -> None:
+    codex_root = tmp_path / "codex"
+    _write_jsonl(codex_root / "2026" / "11" / "27" / "rollout-child.jsonl", [
+        {"type": "session_meta", "payload": {"id": "child", "cwd": str(tmp_path),
+                                                  "thread_source": "subagent", "parent_thread_id": "missing-parent"}},
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "child"}},
+    ])
+    monkeypatch.setattr(host_sessions, "_roots", lambda: (tmp_path / "claude", codex_root))
+    host_sessions._SUMMARY_CACHE.clear()
+    host_sessions._CHILD_FILES_CACHE.clear()
+
+    with pytest.raises(KeyError, match="Host session not found: missing-parent.*rollout-child.jsonl"):
+        host_sessions.resume_host_session("missing-parent", "continue")
+
+
+def test_codex_child_with_followup_parent_meta_is_grouped_under_own_id(tmp_path: Path, monkeypatch) -> None:
+    codex_root = tmp_path / "codex"
+    parent = _write_jsonl(codex_root / "2026" / "11" / "27" / "rollout-parent.jsonl", [
+        {"type": "session_meta", "payload": {"id": "parent", "cwd": str(tmp_path)}},
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "parent task"}},
+    ])
+    child = _write_jsonl(codex_root / "2026" / "11" / "27" / "rollout-child.jsonl", [
+        {"type": "session_meta", "payload": {"id": "child", "cwd": str(tmp_path),
+                                                  "thread_source": "subagent", "parent_thread_id": "parent"}},
+        {"type": "session_meta", "payload": {"id": "parent", "cwd": str(tmp_path)}},
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "child task"}},
+    ])
+    grandchild = _write_jsonl(codex_root / "2026" / "11" / "27" / "rollout-grandchild.jsonl", [
+        {"type": "session_meta", "payload": {"id": "grandchild", "cwd": str(tmp_path),
+                                                  "thread_source": "subagent", "parent_thread_id": "child"}},
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "nested child task"}},
+    ])
+    monkeypatch.setattr(host_sessions, "_roots", lambda: (tmp_path / "claude", codex_root))
+    monkeypatch.setattr(host_sessions, "_session_files", lambda: [(grandchild, "codex"), (child, "codex"), (parent, "codex")])
+    host_sessions._SUMMARY_CACHE.clear()
+    host_sessions._CHILD_CACHE.clear()
+    host_sessions._CHILD_FILES_CACHE.clear()
+
+    listed = host_sessions.list_host_sessions()
+    detail = host_sessions.get_host_session("parent")
+
+    assert [item["session_id"] for item in listed] == ["parent"]
+    assert [item["id"] for item in detail["subagents"]] == ["child"]
+    assert detail["messages"][0]["body"] == "parent task"
+
+
 def _queue_row(operation: str, content: str = "", ts: str = "2026-11-19T10:00:00Z", **extra) -> dict:
     row = {"type": "queue-operation", "operation": operation, "timestamp": ts, "sessionId": "claude", **extra}
     if content:
@@ -1129,6 +1467,23 @@ def test_resume_routes_forward_request_id_and_after_without_loading_detail(tmp_p
         server.shutdown()
 
 
+def test_resume_not_found_http_response_has_stable_error_code(tmp_path: Path, monkeypatch) -> None:
+    from agent_slack import server as server_module
+    from tests.test_titles import _server
+
+    monkeypatch.setattr(server_module, "is_subagent_session", lambda _session_id: False)
+    monkeypatch.setattr(server_module, "start_host_session_resume", lambda *_args: (_ for _ in ()).throw(
+        KeyError("Host session not found: missing; searched ~/.claude/projects and ~/.codex/sessions; it may have been cleaned up")))
+    server, _manager, request = _server(tmp_path)
+    try:
+        code, body = request("POST", "/api/host-sessions/missing/resume", {"body": "continue"})
+        assert code == 404
+        assert body["code"] == "host_session_not_found"
+        assert "searched ~/.claude/projects and ~/.codex/sessions" in body["error"]
+    finally:
+        server.shutdown()
+
+
 def test_authenticated_cancel_route_stops_a_running_resume(tmp_path: Path, monkeypatch) -> None:
     from agent_slack import server as server_module
     from tests.test_titles import _server
@@ -1226,3 +1581,265 @@ def test_stopped_resume_does_not_stay_running(tmp_path, monkeypatch):
     summary["updated_epoch"] = time.time() + 30  # written again later (resumed elsewhere)
     assert hs._public_summary(summary)["status"] == "Running"
     hs._STOPPED_AT.pop("sid-stop", None); hs._RESUMES.pop("sid-stop", None)
+
+
+def test_original_session_is_not_redirected_to_its_fork_and_text_free_tail_still_summarizes(tmp_path, monkeypatch):
+    import json
+    claude_root = tmp_path / "claude-root" / "-proj"
+    claude_root.mkdir(parents=True)
+    host_sessions._clear_session_lookup_caches()
+    project = tmp_path / "proj"
+    project.mkdir()
+    def write(sid, tail_rows):
+        rows = [{"type": "user", "cwd": str(project), "sessionId": sid, "message": {"role": "user", "content": "hello there"}}]
+        rows += tail_rows
+        (claude_root / f"{sid}.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    # Tail is >128 KB of tool-only rows: no readable text in the last window.
+    filler = [{"type": "assistant", "sessionId": "orig", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": str(i), "name": "Bash", "input": {"command": "x" * 3000}}]}} for i in range(80)]
+    write("orig-0000-0000-0000-000000000001", filler)
+    write("fork-0000-0000-0000-000000000002", filler)
+    host_sessions._remember_resume_alias("orig-0000-0000-0000-000000000001", "fork-0000-0000-0000-000000000002") if hasattr(host_sessions, "_remember_resume_alias") else host_sessions._RESUME_ALIASES.update({"orig-0000-0000-0000-000000000001": "fork-0000-0000-0000-000000000002"})
+    detail = host_sessions.get_host_session("orig-0000-0000-0000-000000000001")
+    assert detail and detail["session_id"] == "orig-0000-0000-0000-000000000001"
+    assert host_sessions._find_session_path("orig-0000-0000-0000-000000000001")[0].name.startswith("orig")
+    assert host_sessions.get_host_session("fork-0000-0000-0000-000000000002")
+
+
+def test_turn_duration_and_interrupt_end_a_running_claude_turn(tmp_path):
+    import json
+    root = tmp_path / "claude-root" / "-proj"
+    root.mkdir(parents=True)
+    project = tmp_path / "proj"
+    project.mkdir()
+    def session(sid, tail):
+        rows = [{"type": "user", "cwd": str(project), "sessionId": sid, "message": {"role": "user", "content": "do it"}}] + tail
+        (root / f"{sid}.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        host_sessions._clear_session_lookup_caches()
+        return next(r for r in host_sessions.list_host_sessions() if r["session_id"] == sid)["status"]
+    tool = {"type": "assistant", "message": {"role": "assistant", "stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "1", "name": "Bash", "input": {}}]}}
+    assert session("run-0000-0000-0000-000000000001", [tool]) == "Running"
+    assert session("end-0000-0000-0000-000000000002", [tool, {"type": "system", "subtype": "turn_duration"}]) == "History"
+    interrupted = {"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": "[Request interrupted by user]"}]}}
+    assert session("int-0000-0000-0000-000000000003", [tool, interrupted]) == "History"
+
+
+def test_running_hint_without_a_live_agent_process_reads_as_idle(monkeypatch):
+    import time
+    summary = {"session_id": "live-0000", "project_root": "/proj", "running_hint": True,
+               "updated_epoch": time.time() - 300, "queued_count": 0, "awaiting": None}
+    monkeypatch.setattr(host_sessions, "_live_agent_processes", lambda: [{"pid": "1", "command": "claude", "cwd": "/elsewhere"}])
+    assert host_sessions._public_summary(dict(summary))["status"] == "History"
+    monkeypatch.setattr(host_sessions, "_live_agent_processes", lambda: [{"pid": "1", "command": "claude", "cwd": "/proj"}])
+    assert host_sessions._public_summary(dict(summary))["status"] == "Running"
+    monkeypatch.setattr(host_sessions, "_live_agent_processes", lambda: [{"pid": "2", "command": "claude --resume live-0000 -p", "cwd": "/Users/x"}])
+    assert host_sessions._public_summary(dict(summary))["status"] == "Running"
+    summary["updated_epoch"] = time.time() - 5  # fresh writes are never second-guessed
+    monkeypatch.setattr(host_sessions, "_live_agent_processes", lambda: [])
+    assert host_sessions._public_summary(dict(summary))["status"] == "Running"
+
+
+@pytest.mark.parametrize("changes", [
+    {}, {"status": "busy"}, {"state": "blocked"}, {"kind": "interactive"},
+    {"sessionId": "12345678-0000-0000-0000-000000000099"}, {"status": None},
+])
+def test_claude_retries_only_after_idle_owner_released(tmp_path, monkeypatch, changes):
+    sid = "12345678-0000-0000-0000-000000000001"
+    transcript = tmp_path / (sid + ".jsonl")
+    transcript.touch()
+    monkeypatch.setattr(host_sessions, "_session_files", lambda: [(transcript, "claude")])
+    monkeypatch.setattr(host_sessions, "_summary", lambda *_: {
+        "session_id": sid, "available": True, "project_root": str(tmp_path)})
+    monkeypatch.setattr(host_sessions.shutil, "which", lambda _: "/usr/bin/claude")
+    monkeypatch.setattr(host_sessions.claude_channel, "send", lambda *_: None)
+    runs, controls = [], []
+    owner = dict(id=sid[:8], sessionId=sid, kind="background", state="done", status="idle")
+    owner.update(changes)
+
+    def resume(command, *args):
+        runs.append(command.copy())
+        if len(runs) == 1:
+            return _done(1, "", "Error: That session is running in the background (12345678).")
+        return _done(0, '{"type":"result","result":"continued"}')
+
+    def control(command, **kwargs):
+        controls.append(command[1:])
+        return _done(0, json.dumps([owner]))
+
+    monkeypatch.setattr(host_sessions, "_run_resume_cli", resume)
+    monkeypatch.setattr(host_sessions.subprocess, "run", control)
+    if changes:
+        with pytest.raises(ValueError, match="claude attach 12345678"):
+            host_sessions.resume_host_session(sid, "continue")
+        assert controls == [["agents", "--json"]] and len(runs) == 1
+    else:
+        assert host_sessions.resume_host_session(sid, "continue") == {"session_id": sid, "reply": "continued"}
+        assert controls == [["agents", "--json"], ["stop", sid[:8]]]
+        assert len(runs) == 2 and runs[0] == runs[1] and "--fork-session" not in runs[1]
+
+
+def test_queued_native_resumes_are_serial_and_request_scoped(monkeypatch):
+    sid = "queued-native-test"
+    release = threading.Event()
+    done = threading.Event()
+    seen = []
+
+    def resume(session_id, body):
+        seen.append(body)
+        if body == "first":
+            assert release.wait(3)
+        if body == "third":
+            done.set()
+        return {"session_id": session_id, "reply": body}
+
+    monkeypatch.setattr(host_sessions, "resume_host_session", resume)
+    host_sessions.start_host_session_resume(sid, "first", request_id="a")
+    try:
+        for key, body in [("b", "second"), ("b", "second"), ("c", "third")]:
+            result = host_sessions.start_host_session_resume(sid, body, request_id=key, queue_if_busy=True)
+            assert result["status"] == "queued"
+        assert host_sessions.host_session_resume_status(sid, request_id="b")["status"] == "queued"
+        assert "second" not in seen
+        with pytest.raises(ValueError, match="already running"):
+            host_sessions.start_host_session_resume(sid, "not queued")
+    finally:
+        release.set()
+    assert done.wait(3)
+    assert seen == ["first", "second", "third"]
+    assert host_sessions.host_session_resume_status(sid, request_id="a")["reply"] == "first"
+    assert host_sessions.host_session_resume_status(sid, request_id="b")["reply"] == "second"
+    assert host_sessions.start_host_session_resume(sid, "second", request_id="b", queue_if_busy=True)["status"] == "completed"
+    assert seen == ["first", "second", "third"]
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_native_queue_stops_after_failure_or_cancel(monkeypatch, stop):
+    sid = f"queue-stop-{stop}"
+    release = threading.Event()
+    finished = threading.Event()
+    seen = []
+
+    def resume(session_id, body):
+        seen.append(body)
+        release.wait(3)
+        raise ValueError("failed turn")
+
+    monkeypatch.setattr(host_sessions, "resume_host_session", resume)
+    host_sessions.start_host_session_resume(sid, "first", request_id="a", on_finished=lambda _: finished.set())
+    try:
+        host_sessions.start_host_session_resume(sid, "second", request_id="b", queue_if_busy=True)
+        if stop:
+            host_sessions.cancel_host_session_resume(sid)
+    finally:
+        release.set()
+    if not stop:
+        assert finished.wait(3)
+    assert host_sessions.host_session_resume_status(sid, request_id="b")["status"] == "cancelled"
+    assert "second" not in seen
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+def test_native_launch_then_queued_model_override(tmp_path, monkeypatch, provider):
+    from agent_slack import runners
+    ready, release, done = threading.Event(), threading.Event(), threading.Event()
+    commands = []
+    native = {}
+    monkeypatch.setattr(host_sessions.shutil, "which", lambda name: "/bin/" + name)
+    monkeypatch.setattr(host_sessions, "_remember_resume_alias", lambda *args: None)
+    monkeypatch.setattr(host_sessions, "_load_resume_aliases", lambda: None)
+    monkeypatch.setattr(host_sessions, "_save_resume_aliases", lambda: None)
+    monkeypatch.setattr(host_sessions, "_codex_server_args", lambda: [])
+    monkeypatch.setattr(runners, "validate_choice", lambda *args: args)
+    path = tmp_path / "session.jsonl"
+    path.touch()
+    monkeypatch.setattr(host_sessions, "_find_session_path_direct", lambda sid: (path, provider))
+    monkeypatch.setattr(host_sessions, "_find_session_path", lambda sid: (path, provider))
+    monkeypatch.setattr(host_sessions, "_summary", lambda *args: {
+        "session_id": native["id"], "available": True, "project_root": str(tmp_path)})
+    def run(command, cwd, env, sid):
+        commands.append(command)
+        if len(commands) == 1:
+            assert cwd == str(tmp_path)
+            native["id"] = "test-real-codex-id" if provider == "codex" else sid
+            if provider == "codex":
+                host_sessions._resume_event(sid, {"type": "thread.started", "thread_id": native["id"]})
+            ready.set()
+            assert release.wait(4)
+        if provider == "codex":
+            output = json.dumps({"type": "thread.started", "thread_id": native["id"]}) + "\n" + json.dumps(
+                {"type": "item.completed", "item": {"type": "agent_message", "text": "done"}})
+        else:
+            output = json.dumps({"type": "result", "result": "done", "session_id": sid})
+        return SimpleNamespace(stdout=output, stderr="", returncode=0)
+    monkeypatch.setattr(host_sessions, "_run_resume_cli", run)
+    launch = host_sessions.start_native_session(str(tmp_path), provider, "hello", model="first")
+    try:
+        assert ready.wait(4)
+        queued = host_sessions.start_host_session_resume(native["id"], "next", request_id="next-model",
+                    queue_if_busy=True, model="second", on_finished=lambda _: done.set())
+        assert queued["status"] == "queued"
+    finally:
+        release.set()
+    assert done.wait(4)
+    assert [cmd[cmd.index("--model") + 1] for cmd in commands] == ["first", "second"]
+    assert native["id"] in commands[1]
+    assert host_sessions.host_session_resume_status(launch["session_id"], request_id=launch["request_id"])["session_id"] == native["id"]
+    assert host_sessions.host_session_resume_status(native["id"], request_id="next-model")["status"] == "completed"
+
+
+def test_codex_live_commentary_survives_completion_and_reopen(tmp_path):
+    update = "Checking the installed app. " * 10
+    path = _write_jsonl(tmp_path / "rollout-test.jsonl", [
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "check"}},
+        {"type": "response_item", "payload": {"type": "message", "role": "assistant",
+         "phase": "commentary", "content": update}},
+    ])
+    assert host_sessions._codex_messages(path)[0][-1]["body"] == update.strip()
+    assert not host_sessions._last_transcript_assistant(path, "codex")
+    assert not host_sessions._final_fingerprint(path, "codex")
+    with path.open("a") as handle:
+        handle.write(json.dumps({"type": "response_item", "payload": {"type": "message",
+                     "role": "assistant", "phase": "final_answer", "content": "done"}}) + "\n")
+    expected = ["check", update.strip(), "done"]
+    assert [m["body"] for m in host_sessions._codex_messages(path)[0]] == expected
+    assert host_sessions._last_transcript_assistant(path, "codex") == "done"
+    assert [m["body"] for m in host_sessions._codex_messages(path)[0]] == expected
+
+
+def test_codex_stream_skips_non_message_deltas():
+    events = [{"type": "item.delta", "item": {"type": kind}, "delta": kind}
+              for kind in ("command_execution", "reasoning", "agent_message", "mcp_tool_call")]
+    assert host_sessions._last_codex_stream_text(events) == "agent_message"
+
+
+def test_codex_custom_tool_preview_tracks_call_without_exposing_data(tmp_path):
+    path = _write_jsonl(tmp_path / "rollout-custom.jsonl", [
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "check"}},
+        {"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": "a", "name": "exec", "input": "private command"}},
+    ])
+    assert host_sessions._progress(path, "codex") == [
+        {"id": "a", "kind": "tool", "label": "Run script", "state": "running", "at": ""}
+    ]
+    with path.open("a") as out:
+        out.write(json.dumps({"type": "response_item", "payload": {
+            "type": "custom_tool_call_output", "call_id": "a", "output": "private output"}}) + "\n")
+    assert host_sessions._progress(path, "codex") == [
+        {"id": "a", "kind": "tool", "label": "Run script", "state": "done", "at": ""}
+    ]
+
+
+@pytest.mark.parametrize("source,expected", [
+    ("await eval(load('d'))(`curl -s http://localhost/private; h._progress(p,'codex')`)",
+     "Check HTTP · Inspect session"),
+    ("await eval(load('d'))(`python -c 'h._progress(p)'; python /tmp/as-working-live.py`)",
+     "Inspect session · Run Python"),
+    ('tools.exec_command({cmd:"python -m pytest tests/private.py"})', "Run Python tests"),
+    ('tools.write_stdin({session_id:123})', "Check running process"),
+    ('tools.web__run({search_query:[{q:"private"}]})', "Search the web"),
+    ('unrecognized("private")', "Run script"),
+])
+def test_custom_tool_labels_describe_actions_without_arguments(tmp_path, source, expected):
+    rows = [
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "check"}},
+        {"type": "response_item", "payload": {"type": "custom_tool_call", "name": "exec", "input": source}},
+    ]
+    assert host_sessions._progress(tmp_path / "unused", "codex", rows)[0]["label"] == expected
