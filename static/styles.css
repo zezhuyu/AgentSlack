@@ -2584,3 +2584,36 @@ menu {
 .permission-option { display: flex; gap: 8px; align-items: flex-start; cursor: pointer; }
 .permission-option small { display: block; opacity: 0.7; }
 .permission-other { width: 100%; box-sizing: border-box; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--border, #c0c0c0); font: inherit; }
+
+.host-awaiting .permission-question-form { margin-top: 10px; min-width: 0; }
+.host-awaiting .permission-question { padding: 0; min-width: 0; border: 0; gap: 8px; }
+.host-awaiting .permission-question legend { padding: 0 0 10px; max-width: 100%; overflow-wrap: anywhere; }
+.host-awaiting .permission-option, .host-awaiting .permission-other {
+  min-height: 44px; padding: 9px 12px; border: 1px solid var(--line);
+  color: var(--main-ink); background: var(--surface); border-radius: 10px;
+  font-size: max(16px, 1em); line-height: 1.35; align-items: center; overflow-wrap: anywhere;
+}
+.host-awaiting .permission-option:has(:checked) { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--surface)); }
+.host-awaiting .permission-option input { margin: 0; width: 18px; height: 18px; flex: none; accent-color: var(--accent); }
+.host-awaiting .permission-approve { min-height: 44px; font: inherit; font-weight: 600; flex: 1; }
+.question-feedback:empty { display: none; }
+
+.permission-plan { grid-column: 1 / -1; max-height: 40vh; overflow: auto; overflow-wrap: anywhere; font-size: 13px; padding: 10px 12px; border: 1px solid var(--border, #d8d8d8); border-radius: 8px; background: var(--surface, transparent); }
+.permission-plan > :first-child { margin-top: 0; } .permission-plan > :last-child { margin-bottom: 0; }
+.permission-plan-actions { grid-column: 1 / -1; display: grid; gap: 6px; margin-top: 8px; }
+.permission-card-actions.permission-plan-actions { display: grid; }
+.permission-plan-choice { text-align: left; padding: 8px 12px; border-radius: 8px; cursor: pointer; border: 1px solid var(--border, #d8d8d8); background: var(--surface, transparent); font: inherit; color: inherit; }
+.permission-plan-choice:hover:not(:disabled) { border-color: var(--accent, #4a7); }
+.permission-plan-feedback-row { display: flex; gap: 8px; align-items: center; }
+.permission-plan-feedback { flex: 1; min-width: 0; font: inherit; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border, #d8d8d8); }
+.permission-plan-send { padding: 8px 12px; border-radius: 8px; cursor: pointer; }
+.host-awaiting-text.message-content { white-space: normal; }
+.permission-cards { flex: 0 1 auto; max-height: 65vh; overflow-y: auto; overscroll-behavior: contain; padding-bottom: 8px; }
+.permission-plan-choice.permission-approve { min-height: 44px; color: white; background: #007a5a; text-align: center; font-weight: 600; }
+
+.permission-card .bash-command { max-height: 22vh; overflow: auto; }
+.permission-card-actions.bash-choices { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1fr); }
+.bash-choices button { min-height: 44px; text-align: left; font: inherit; white-space: normal; overflow-wrap: anywhere; }
+.bash-choice { background: transparent; color: inherit; border: 1px solid currentColor; }
+.bash-choices button:disabled { opacity: .6; cursor: default; }
+.permission-card:has(.bash-choices) .permission-expiry { color: inherit; opacity: .85; }

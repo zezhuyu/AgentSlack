@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, Menu, Tray, clipboard, dialog, ipcMain, nativeImage, session, shell, systemPreferences, safeStorage } = require('electron');
+const { app, BrowserWindow, Menu, Notification, Tray, clipboard, dialog, ipcMain, nativeImage, session, shell, systemPreferences, safeStorage } = require('electron');
 const { spawn, execFile, execFileSync } = require('child_process');
 const fs = require('fs');
 const http = require('http');
@@ -581,6 +581,23 @@ function waitForHealth(port, attempts = 80) {
   });
 }
 
+function showQuestionNotification(line) {
+  try {
+    const { title, body, sid } = JSON.parse(line);
+    if (!Notification.isSupported() || !sid || !body) return;
+    const notification = new Notification({ title, body });
+    notification.on('click', () => {
+      showWindow();
+      if (mainWindow && backendPort) {
+        mainWindow.loadURL(`http://127.0.0.1:${backendPort}/#host=${encodeURIComponent(sid)}`);
+      }
+    });
+    notification.show();
+  } catch (error) {
+    console.warn('Unable to show agent question', error.message);
+  }
+}
+
 async function startBackend() {
   if (isQuitting) return null;
   const port = configuredPort();
@@ -619,9 +636,11 @@ async function startBackend() {
       PYTHONUNBUFFERED: '1',
       PYTHONDONTWRITEBYTECODE: '1',
       AGENT_SLACK_DESKTOP_SECRET: desktopSecret,
+      AGENT_SLACK_QUESTION_FD: "3",
     },
-    stdio: ['ignore', log, log],
+    stdio: ['ignore', log, log, 'pipe'],
   });
+  require('node:readline').createInterface({ input: backend.stdio[3] }).on('line', showQuestionNotification);
   backend.once('exit', () => { backend = null; });
   await waitForHealth(port);
   if (isQuitting) return null;

@@ -357,7 +357,7 @@ function renderHostSessionRow(session) {
   button.classList.toggle("unavailable", !session.available);
   const isResuming = session.resuming || state.hostResumes.has(session.session_id);
   const isRunning = session.status === "Running" || isResuming;
-  const statusLabel = isResuming ? "Resuming…" : session.awaiting ? "Needs you" : isRunning ? "Running" : "Idle";
+  const statusLabel = session.awaiting ? "Needs you" : isResuming ? "Resuming…" : isRunning ? "Running" : "Idle";
   const title = document.createElement("strong"); title.textContent = session.title;
   const subtitle = document.createElement("span"); subtitle.textContent = `${session.agent_type} · ${session.project_name}`;
   const small = document.createElement("small");
@@ -442,7 +442,8 @@ async function loadAllSessions() {
         syncHostProgress(activeSession);
         if (state.hostSubagentId) {
           await openHostSubagent(activeSession.session_id, state.hostSubagentId);
-        } else if (state.hostMessagesStatus !== activeSession.status
+        } else if (state.hostSessionDetails.get(activeSession.session_id)?.awaiting?.id !== activeSession.awaiting?.id
+          || state.hostMessagesStatus !== activeSession.status
           || state.currentChatUpdatedAt !== (activeSession.updated_at || null)
           || (activeSession.size_bytes !== undefined && state.currentChatSize !== activeSession.size_bytes)) {
           await refreshHostDetail(activeSession.session_id);
@@ -506,36 +507,47 @@ function renderHostSessionDetails(session) {
   setHostMode(true);
   syncTurnModel(session);
   const isResuming = session.resuming || state.hostResumes.has(session.session_id);
-  const status = isResuming ? "Resuming…" : session.awaiting ? "Needs you" : session.status === "Running" ? "Working…" : "Idle";
+  const status = session.awaiting ? "Needs you" : isResuming ? "Resuming…" : session.status === "Running" ? "Working…" : "Idle";
   state.hostSessionStatus = session.status || "History";
   $("chatMembers").textContent = `${status} · ${session.project_name} · ${session.agent_type} · ${session.session_id}`;
 }
 
-// The agent is blocked on a question or plan approval that is answered in the terminal.
+// Keep the same form during transcript refreshes, including the pending send.
 function renderHostAwaiting(awaiting) {
+  const sessionId = state.hostSessionId;
+  const key = JSON.stringify([sessionId, awaiting.id, awaiting.items]);
+  if (state.hostQuestionCard?.key === key) {
+    $("messages").appendChild(state.hostQuestionCard.card);
+    return;
+  }
   const card = document.createElement("section");
   card.className = `host-awaiting kind-${awaiting.kind}`;
   const heading = document.createElement("div");
   heading.className = "host-awaiting-heading";
   heading.textContent = awaiting.kind === "plan" ? "Plan ready for your approval" : "Waiting for your answer";
-  const text = document.createElement("div");
-  text.className = "host-awaiting-text";
-  text.textContent = awaiting.text;
-  card.append(heading, text);
-  if (awaiting.options?.length) {
-    const options = document.createElement("ul");
-    options.className = "host-awaiting-options";
-    awaiting.options.forEach((label) => {
-      const item = document.createElement("li");
-      item.textContent = label;
-      options.appendChild(item);
+  card.appendChild(heading);
+  if (awaiting.kind === "question") {
+    const questions = (awaiting.items || [awaiting]).map(item => ({
+      question: item.text, multiSelect: item.multi, options: (item.options || []).map(label => ({ label })),
+    }));
+    renderQuestionForm({ tool_input: { questions } }, card, async answers => {
+      await api(`/api/host-sessions/${encodeURIComponent(sessionId)}/answer`, {
+        method: "POST", body: JSON.stringify({ question_id: awaiting.id, answers }),
+      });
+      heading.textContent = "Answer sent";
+      if (state.hostSessionId === sessionId && !state.hostSubagentId) void refreshHostDetail(sessionId);
     });
-    card.appendChild(options);
+  } else {
+    const text = document.createElement("div");
+    text.className = "host-awaiting-text message-content";
+    if (awaiting.kind === "plan") text.innerHTML = renderMarkdown(String(awaiting.text || ""));
+    else text.textContent = awaiting.text;
+    const note = document.createElement("div");
+    note.className = "host-awaiting-note";
+    note.textContent = "Use the live plan card above to approve or request changes. If it expired, answer in Claude Code.";
+    card.append(text, note);
   }
-  const note = document.createElement("div");
-  note.className = "host-awaiting-note";
-  note.textContent = `Answer in the terminal${awaiting.multi ? " (you can pick several)" : ""}${awaiting.questions > 1 ? ` · ${awaiting.questions} questions` : ""}.`;
-  card.appendChild(note);
+  state.hostQuestionCard = { key, card };
   $("messages").appendChild(card);
 }
 
@@ -640,7 +652,7 @@ function permissionInputSummary(input) {
 }
 
 // Claude's AskUserQuestion arrives as a permission request; answer it with options and free text instead of approve/deny.
-function renderQuestionForm(permission, card) {
+function renderQuestionForm(permission, card, answerNative) {
   const questions = Array.isArray(permission.tool_input?.questions) ? permission.tool_input.questions : [];
   const form = document.createElement("form");
   form.className = "permission-question-form";
@@ -688,25 +700,112 @@ function renderQuestionForm(permission, card) {
   const send = async (body) => {
     submit.disabled = skip.disabled = true;
     try { await api(`/api/permissions/${encodeURIComponent(permission.request_id)}/decision`, { method: "POST", body: JSON.stringify(body) }); }
-    catch (error) { if (![404, 409].includes(error.status)) console.warn("Unable to answer question", error); submit.disabled = skip.disabled = false; }
+    catch (error) {
+      if ([404, 409].includes(error.status)) feedback.textContent = "This request expired. Answer in the terminal.";
+      else { console.warn("Unable to answer question", error); feedback.textContent = error.message || "Could not send the answer. Try again."; submit.disabled = skip.disabled = false; }
+    }
     await loadPermissions();
   };
-  form.onsubmit = (event) => {
+  const feedback = document.createElement("div");
+  feedback.className = "question-feedback";
+  feedback.setAttribute("role", "status");
+  form.onsubmit = async (event) => {
     event.preventDefault();
-    const answers = {};
+    if (submit.disabled) return;
+    const answers = Object.create(null);
     fields.forEach((field) => {
       const typed = field.other.value.trim();
       const picked = field.inputs.filter((item) => item.checked).map((item) => item.value);
       const value = [...picked, ...(typed ? [typed] : [])].join(", ");
       if (value) answers[field.question] = value;
     });
-    if (!Object.keys(answers).length) return;
-    void send({ decision: "allow", answers });
+    if (!fields.length || Object.keys(answers).length !== fields.length) {
+      feedback.textContent = "Choose or type an answer for each question.";
+      return;
+    }
+    feedback.textContent = "";
+    if (answerNative) {
+      submit.disabled = true;
+      feedback.textContent = "Sending…";
+      fields.forEach(({ inputs, other }) => [...inputs, other].forEach(input => { input.disabled = true; }));
+      try {
+        await answerNative(answers);
+        feedback.textContent = "";
+        submit.textContent = "Sent";
+      } catch (error) {
+        feedback.textContent = error.message || "Delivery uncertain. Check the session before retrying.";
+        submit.disabled = false;
+        fields.forEach(({ inputs, other }) => [...inputs, other].forEach(input => { input.disabled = false; }));
+      }
+      return;
+    }
+    await send({ decision: "allow", answers });
   };
   skip.onclick = () => send({ decision: "deny", reason: "The user chose not to answer in Agent Slack." });
-  actions.append(submit, skip);
+  actions.appendChild(submit);
+  form.appendChild(feedback);
+  if (!answerNative) actions.appendChild(skip);
   form.appendChild(actions);
   card.appendChild(form);
+}
+
+// Claude's ExitPlanMode arrives as a permission request; offer the same choices as the terminal.
+function renderPlanForm(permission, card) {
+  const plan = document.createElement("div");
+  plan.className = "permission-plan message-content";
+  plan.innerHTML = renderMarkdown(String(permission.tool_input?.plan || "") || "_(no plan text)_");
+  const list = document.createElement("div");
+  list.className = "permission-plan-actions";
+  const note = document.createElement("small");
+  note.className = "permission-expiry";
+  note.setAttribute("role", "status");
+  const resolve = async (body) => {
+    list.querySelectorAll("button, input").forEach((item) => { item.disabled = true; });
+    try { await api(`/api/permissions/${encodeURIComponent(permission.request_id)}/decision`, { method: "POST", body: JSON.stringify(body) }); }
+    catch (error) {
+      if ([404, 409].includes(error.status)) note.textContent = "This request expired. Answer in the terminal.";
+      else { console.warn("Unable to resolve plan", error); note.textContent = error.message || "Could not send. Try again."; list.querySelectorAll("button, input").forEach((item) => { item.disabled = false; }); }
+    }
+    await loadPermissions();
+  };
+  const options = permission.plan_options || [];
+  if (!options.length) note.textContent = "Claude’s edit choices are unavailable. Approval won’t request a mode change.";
+  for (const { mode, label } of options.length ? options : [{ label: "Approve plan" }]) {
+    if (options.length && !mode) {
+      const terminal = document.createElement("div");
+      terminal.textContent = label + " (terminal only)";
+      list.appendChild(terminal);
+      continue;
+    }
+    const approve = document.createElement("button");
+    approve.type = "button";
+    approve.className = "permission-plan-choice permission-approve";
+    approve.textContent = label;
+    approve.onclick = () => resolve({ decision: "allow", mode });
+    list.appendChild(approve);
+  }
+  const row = document.createElement("form");
+  row.className = "permission-plan-feedback-row";
+  const number = document.createElement("span");
+  number.textContent = "Or";
+  const input = document.createElement("input");
+  input.type = "text";
+  input.className = "permission-plan-feedback";
+  input.placeholder = "Tell Claude what to change";
+  input.setAttribute("aria-label", "Tell Claude what to change");
+  const send = document.createElement("button");
+  send.type = "submit";
+  send.className = "permission-plan-send";
+  send.textContent = "Send";
+  send.disabled = true;
+  input.oninput = () => { send.disabled = !input.value.trim(); };
+  row.onsubmit = (event) => {
+    event.preventDefault();
+    if (input.value.trim()) resolve({ decision: "deny", reason: input.value.trim() });
+  };
+  row.append(number, input, send);
+  list.appendChild(row);
+  card.append(plan, list, note);
 }
 
 async function loadPermissions() {
@@ -745,26 +844,44 @@ function renderPermissions() {
     header.append(title, cwd);
     const summary = document.createElement("div");
     summary.className = "permission-card-summary";
-    summary.textContent = permission.status === "resolved" ? (permission.tool_name === "AskUserQuestion" ? (permission.decision === "allow" ? "Answered" : "Skipped") : permission.decision === "allow" ? "Approved" : "Denied") : permissionInputSummary(permission.tool_input);
+    summary.textContent = permission.status === "resolved" ? (permission.tool_name === "AskUserQuestion" ? (permission.decision === "allow" ? "Answered" : "Skipped") : permission.tool_name === "ExitPlanMode" ? (permission.decision === "allow" ? "Plan approval sent" : "Changes requested") : permission.decision === "allow" ? "Approved" : "Denied") : permissionInputSummary(permission.tool_input);
     card.append(header, summary);
     if (permission.status === "pending" && permission.tool_name === "AskUserQuestion" && permission.tool_input?.questions) {
       summary.textContent = "Claude is asking you a question";
       renderQuestionForm(permission, card);
+    } else if (permission.status === "pending" && permission.tool_name === "ExitPlanMode") {
+      summary.textContent = "Approve Claude’s plan and choose how to handle edits";
+      renderPlanForm(permission, card);
     } else if (permission.status === "pending") {
       const expiry = document.createElement("small");
       expiry.className = "permission-expiry";
-      expiry.textContent = `Expires in ${Math.max(0, Math.ceil(permission.expires - Date.now()))}s`;
+      expiry.textContent = `Expires in ${Math.max(0, Math.ceil(permission.expires - Date.now() / 1000))}s`;
       const actions = document.createElement("div");
       actions.className = "permission-card-actions";
-      [["Approve", "allow", "permission-approve"], ["Deny", "deny", "permission-deny"]].forEach(([label, decision, className]) => {
+      const choices = permission.bash_options?.length ? permission.bash_options
+        : [{ label: "Approve", action: "once" }, { label: "Deny", action: "deny" }];
+      if (permission.bash_options?.length) {
+        actions.classList.add("bash-choices");
+        summary.textContent = permission.tool_input.command || summary.textContent;
+        summary.classList.add("bash-command");
+      }
+      choices.forEach(({label, action}) => {
         const button = document.createElement("button");
         button.type = "button";
-        button.className = className;
-        button.textContent = label;
+        button.className = action === "deny" ? "permission-deny" : action === "once" ? "permission-approve" : "bash-choice";
+        button.textContent = action ? label : label + " (terminal only)";
+        button.disabled = !action;
         button.onclick = async () => {
-          button.disabled = true;
-          try { await api(`/api/permissions/${encodeURIComponent(permission.request_id)}/decision`, { method: "POST", body: JSON.stringify({ decision }) }); }
-          catch (error) { if (![404, 409].includes(error.status)) console.warn("Unable to resolve permission", error); }
+          if (!action || button.disabled) return;
+          const decision = action === "deny" ? "deny" : "allow";
+          const mode = ["auto", "remember"].includes(action) ? action : undefined;
+          const buttons = actions.querySelectorAll("button:enabled");
+          buttons.forEach(item => { item.disabled = true; });
+          try { await api(`/api/permissions/${encodeURIComponent(permission.request_id)}/decision`, { method: "POST", body: JSON.stringify({ decision, mode }) }); }
+          catch (error) {
+            if ([404, 409].includes(error.status)) expiry.textContent = "This request expired. Answer in the terminal.";
+            else { expiry.textContent = error.message || "Unable to send decision."; buttons.forEach(item => { item.disabled = false; }); }
+          }
           await loadPermissions();
         };
         actions.appendChild(button);
@@ -883,6 +1000,7 @@ function renderHostSession(session, sessionId, requestId, preserveScroll) {
   syncHostProgress(session);
   if (session.status === "Running" && session.queued?.length) renderHostQueue(session.queued);
   if (session.awaiting) renderHostAwaiting(session.awaiting);
+  else state.hostQuestionCard = null;
   messages.scrollTop = preserveScroll && !followLatest ? previousScrollTop : messages.scrollHeight;
 }
 

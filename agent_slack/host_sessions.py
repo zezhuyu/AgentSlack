@@ -51,6 +51,9 @@ def _display_transcript_text(body: str, role: str) -> str:
     if "claude-mem" in body.lower():
         return ""
     if role == "user":
+        replies = _question_reply(body)
+        if replies is not None:
+            return "\n\n".join(f"Re: {r.get('question', '')}\n{r.get('answer', '')}" for r in replies)
         body = _CLAUDE_COMMAND_WRAPPER.sub(
             lambda match: " ".join(part.strip() for part in match.groups() if part and part.strip()), body
         )
@@ -171,6 +174,20 @@ def _save_notify_state(path: Path, state: dict) -> None:
     os.replace(tmp, path)
 
 
+def _notify_question(data_root: Path, sid: str, summary: dict, awaiting: dict) -> None:
+    from .push import notify_run_finished
+    lead = "Plan ready for approval" if awaiting.get("kind") == "plan" else "Waiting for your answer"
+    title = str(summary.get("title") or "Host session")
+    body = f"{lead}: {awaiting.get('text') or ''}"
+    # The packaged desktop supplies a private pipe. Web Push works independently.
+    if os.environ.get("AGENT_SLACK_QUESTION_FD") == "3":
+        try:
+            os.write(3, (json.dumps({"title": title[:80], "body": body[:300], "sid": sid}) + "\n").encode())
+        except OSError:
+            pass
+    notify_run_finished(data_root, title=title, body=body, deep_link=f"#host={sid}")
+
+
 class HostSessionWatcher:
     def __init__(self, data_root: Path, interval: float = 5.0):
         self.data_root, self.interval = Path(data_root), interval
@@ -201,29 +218,20 @@ class HostSessionWatcher:
                 status = summary.get("status")
                 found_path, backend = by_session.get(sid, (None, ""))
                 awaiting = summary.get("awaiting")
-                if old is None:
-                    state[key] = {"status": status, "fingerprint": "", "notified": "",
-                                  "awaiting_notified": (awaiting or {}).get("id", "")}
-                    continue
+                first_seen = old is None
+                if first_seen:
+                    old = state[key] = {"status": status, "fingerprint": "", "notified": ""}
                 previous = old.get("status")
                 old["status"] = status
                 if awaiting and awaiting.get("id") and old.get("awaiting_notified") != awaiting["id"]:
-                    old["awaiting_notified"] = awaiting["id"]  # claim first: one push per question
+                    old["awaiting_notified"] = awaiting["id"]
                     try:
-                        recent = now - datetime.fromisoformat(str(summary.get("updated_at"))).timestamp() < 30 * 60
+                        timestamp = awaiting.get("at") if first_seen else summary.get("updated_at")
+                        recent = now - datetime.fromisoformat(str(timestamp)).timestamp() < 30 * 60
                     except ValueError:
                         recent = False
-                    try:
-                        if not recent:
-                            raise LookupError("stale question: recorded, not announced")
-                        from .push import notify_run_finished
-                        lead = "Plan ready for approval" if awaiting.get("kind") == "plan" else "Waiting for your answer"
-                        notify_run_finished(self.data_root, title=str(summary.get("title") or "Host session"),
-                                            body=f"{lead}: {awaiting.get('text') or ''}", deep_link=f"#host={sid}")
-                    except LookupError:
-                        pass
-                    except Exception:
-                        pass
+                    if recent:
+                        _notify_question(self.data_root, sid, summary, awaiting)
                 if status != "Running" and found_path and (previous == "Running" or key in self._pending):
                     fingerprint = _final_fingerprint(found_path, backend)
                 else:
@@ -581,7 +589,7 @@ def _claude_messages(path: Path, rows: list[dict[str, Any]] | None = None) -> tu
         nonlocal user_body, assistant_parts
         if user_body:
             messages.append({"author_type": "user", "author_label": "You", "body": user_body})
-        elif assistant_parts and (not path.is_file() or path.stat().st_size <= _TRANSCRIPT_LIMIT):
+        elif assistant_parts and not messages and (not path.is_file() or path.stat().st_size <= _TRANSCRIPT_LIMIT):
             # Ignore orphaned replies unless the prompt fell outside the transcript tail.
             assistant_parts.clear()
         for parts in assistant_parts.values():
@@ -591,7 +599,13 @@ def _claude_messages(path: Path, rows: list[dict[str, Any]] | None = None) -> tu
         user_body = ""
         assistant_parts = {}
 
-    for row in rows if rows is not None else _transcript_rows(path):
+    rows = rows if rows is not None else _transcript_rows(path)
+    history = {}
+    _awaiting_from_rows(rows, history)
+    for row in rows:
+        if id(row) in history:
+            finish_turn()
+            _append_question_history(messages, "Claude", history[id(row)])
         cwd = cwd or str(row.get("cwd") or "")
         channel_body = _channel_prompt(row)
         if row.get("type") not in {"user", "assistant"} or row.get("isSidechain") or (row.get("isMeta") and not channel_body):
@@ -619,7 +633,13 @@ def _codex_messages(path: Path, rows: list[dict[str, Any]] | None = None) -> tup
     cwd = ""
     session_id = path.stem.removeprefix("rollout-")
     title = ""
-    for row in rows if rows is not None else _transcript_rows(path):
+    rows = rows if rows is not None else _transcript_rows(path)
+    history = {}
+    _awaiting_from_rows(rows, history)
+    for row in rows:
+        if id(row) in history:
+            _append_question_history(messages, "Codex", history[id(row)])
+            continue
         payload = row.get("payload") or {}
         if row.get("type") == "session_meta":
             cwd = cwd or str(payload.get("cwd") or "")
@@ -652,43 +672,132 @@ _INTERACTIVE_TOOLS = {"AskUserQuestion": "question", "ExitPlanMode": "plan"}
 _AWAITING_MAX_AGE = 24 * 60 * 60
 
 
-def _awaiting_from_rows(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
-    pending: dict[str, dict[str, Any]] = {}
-    for row in rows:
-        message = row.get("message") or {}
-        content = message.get("content")
-        if row.get("isSidechain") or not isinstance(content, list):
-            if row.get("type") == "user" and isinstance(content, str) and content.strip():
-                pending.clear()  # the user typed something else: the question was dropped
+def _question_json(value: Any) -> Any:
+    if not isinstance(value, str):
+        return value
+    try:
+        return json.loads(value)
+    except ValueError:
+        return None
+
+
+def _question_reply(body: str) -> list[dict] | None:
+    if not body.startswith("<send_user_message_question_reply>"):
+        return None
+    items = _question_json(body.removeprefix("<send_user_message_question_reply>").removesuffix("</send_user_message_question_reply>"))
+    return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+
+
+def _question_items(data: dict) -> list[dict]:
+    items = []
+    questions = data.get("questions")
+    for q in questions if isinstance(questions, list) else []:
+        if not isinstance(q, dict):
             continue
-        if row.get("type") == "assistant":
-            for block in content:
-                if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name") in _INTERACTIVE_TOOLS:
-                    pending[str(block.get("id") or "")] = _awaiting_info(block, str(row.get("timestamp") or ""))
-        elif row.get("type") == "user":
-            for block in content:
-                if isinstance(block, dict) and block.get("type") == "tool_result":
-                    pending.pop(str(block.get("tool_use_id") or ""), None)
-                elif isinstance(block, dict) and block.get("type") == "text" and str(block.get("text") or "").strip():
+        text = str(q.get("question") or q.get("title") or q.get("header") or "").strip()
+        if not text:
+            continue
+        choices = q.get("options")
+        options = [o.get("label") if isinstance(o, dict) else o for o in choices] if isinstance(choices, list) else []
+        items.append({"text": text[:2000], "options": [o[:300] for o in options if isinstance(o, str) and o][:20],
+                      "multi": bool(q.get("multiSelect")), "key": str(q.get("id") or text)})
+    return items
+
+
+def _awaiting_from_rows(rows: list[dict[str, Any]], history: dict | None = None) -> dict[str, Any] | None:
+    pending = {}
+    turn_id = None
+
+    def ask(key, data, at, kind="question"):
+        if not isinstance(key, str) or not key or not isinstance(data, dict):
+            return
+        if kind == "plan":
+            text = next((line.strip("# ").strip() for line in str(data.get("plan") or "").splitlines() if line.strip()), "Plan ready for approval")
+            items = [{"text": text[:300], "options": [], "multi": False}]
+        else:
+            items = _question_items(data)
+        if items:
+            pending[key] = {"id": key, "kind": kind, "at": at, "items": items, "questions": len(items), **items[0]}
+
+    def resolve(key, answers=None):
+        question = pending.pop(key, None) if isinstance(key, str) else None
+        if not question or history is None or question["kind"] != "question":
+            return
+        for item in question["items"]:
+            answer = answers.get(item["key"], answers.get(item["text"])) if isinstance(answers, dict) else None
+            if isinstance(answer, dict):
+                answer = answer.get("answers")
+            if isinstance(answer, list):
+                answer = ", ".join(a for a in answer if isinstance(a, str))
+            history.setdefault(id(row), []).append((item, answer if isinstance(answer, str) else ""))
+
+    for row in rows:
+        if row.get("isSidechain"):
+            continue
+        at = str(row.get("timestamp") or "")
+        if row.get("type") == "event_msg" and (row.get("payload") or {}).get("type") == "task_started":
+            turn_id = row["payload"].get("turn_id")
+        if row.get("type") == "response_item":
+            payload = row.get("payload") or {}
+            kind = payload.get("type")
+            key = payload.get("call_id")
+            if kind == "function_call" and payload.get("name") in {"request_user_input", "request_user_input_async"}:
+                ask(key, _question_json(payload.get("arguments")), at)
+                if isinstance(key, str) and key in pending:
+                    meta = payload.get("internal_chat_message_metadata_passthrough") or {}
+                    pending[key].update(tool=payload["name"], turn_id=meta.get("turn_id") or turn_id)
+                    for index, item in enumerate(pending[key]["items"]):
+                        item["index"] = index
+            elif kind == "function_call_output" and isinstance(key, str) and key in pending:
+                output = _question_json(payload.get("output"))
+                # Async acceptance is a delivery receipt. The user's answer comes later.
+                if not isinstance(output, dict) or output.get("accepted") is not True:
+                    resolve(key, output.get("answers") if isinstance(output, dict) else None)
+            elif pending and kind == "message" and payload.get("role") == "user":
+                body = _text(payload.get("content"))
+                replies = _question_reply(body)
+                if replies is not None:
+                    for reply in replies:
+                        ref = _question_json(reply.get("questionItemId"))
+                        if not (isinstance(ref, list) and len(ref) == 3 and isinstance(ref[1], str)):
+                            continue
+                        call = pending.get(ref[1])
+                        if not call:
+                            continue
+                        answered = next((q for q in call["items"] if q["text"] == reply.get("question")), None)
+                        if answered:
+                            if history is not None:
+                                history.setdefault(id(row), []).append((answered, str(reply.get("answer") or "")))
+                            call["items"].remove(answered)
+                            if call["items"]:
+                                call.update(call["items"][0], questions=len(call["items"]))
+                            else:
+                                pending.pop(ref[1])
+                elif body and not is_injected(body):
                     pending.clear()
+        elif row.get("type") == "event_msg" and (row.get("payload") or {}).get("type") == "turn_aborted":
+            pending.clear()
+        elif row.get("type") in {"assistant", "user"} and not row.get("isMeta") and not row.get("queueTranscriptOnly"):
+            content = (row.get("message") or {}).get("content")
+            if pending and row["type"] == "user" and _text(content):
+                pending.clear()
+            for block in content if isinstance(content, list) else []:
+                if not isinstance(block, dict):
+                    continue
+                if row["type"] == "assistant" and block.get("type") == "tool_use" and block.get("name") in _INTERACTIVE_TOOLS:
+                    ask(block.get("id"), block.get("input") or {}, at, _INTERACTIVE_TOOLS[block["name"]])
+                elif row["type"] == "user" and block.get("type") == "tool_result":
+                    result = row.get("toolUseResult")
+                    resolve(block.get("tool_use_id"), result.get("answers") if isinstance(result, dict) else None)
     return next(reversed(pending.values()), None) if pending else None
 
 
-def _awaiting_info(block: dict[str, Any], at: str) -> dict[str, Any]:
-    kind = _INTERACTIVE_TOOLS[str(block.get("name"))]
-    data = block.get("input") if isinstance(block.get("input"), dict) else {}
-    text, options, multi, count = "", [], False, 1
-    if kind == "question":
-        questions = [q for q in (data.get("questions") or []) if isinstance(q, dict)]
-        count = len(questions) or 1
-        first = questions[0] if questions else {}
-        text = str(first.get("question") or first.get("header") or "Claude is asking you a question")
-        multi = bool(first.get("multiSelect"))
-        options = [str(o.get("label") or "")[:80] for o in (first.get("options") or []) if isinstance(o, dict) and o.get("label")][:6]
-    else:
-        text = next((line.strip("# ").strip() for line in str(data.get("plan") or "").splitlines() if line.strip()), "Plan ready for approval")
-    return {"id": str(block.get("id") or ""), "kind": kind, "text": text[:300], "options": options,
-            "multi": multi, "questions": count, "at": at}
+def _append_question_history(messages, label, history):
+    for item, answer in history:
+        body = "\n".join([item["text"], *("- " + opt for opt in item.get("options", []))])
+        messages.append({"author_type": "assistant", "author_label": label, "body": body, "phase": "commentary"})
+        if answer:
+            messages.append({"author_type": "user", "author_label": "You", "body": answer})
 
 
 # Claude Code logs messages submitted while it is busy as queue-operation rows: "enqueue" adds one,
@@ -1014,6 +1123,13 @@ def _summary(path: Path, backend: str) -> dict[str, Any] | None:
                 tail = source.read().decode("utf-8", errors="replace")
                 if window >= size or _tail_has_text(tail, backend):
                     break
+            # An asynchronous question can precede many tool events. Keep it
+            # visible until its matching answer, even outside the preview window.
+            if size > window and window < _TRANSCRIPT_LIMIT and time.time() - stat.st_mtime < _AWAITING_MAX_AGE:
+                source.seek(max(0, size - _TRANSCRIPT_LIMIT))
+                prefix = source.read(min(size, _TRANSCRIPT_LIMIT) - window)
+                if any(marker in prefix for marker in (b'request_user_input', b'AskUserQuestion', b'ExitPlanMode')):
+                    tail = prefix.decode("utf-8", errors="replace") + tail
         session_id = path.stem if backend == "claude" else path.stem.removeprefix("rollout-")
         cwd = ""
         parent_thread_id = ""
@@ -1130,7 +1246,7 @@ def _summary(path: Path, backend: str) -> dict[str, Any] | None:
         "sdk_prompt": sdk_prompt,
         "updated_epoch": stat.st_mtime,
         "queued_count": len(_queue_from_rows(tail_rows)) if backend == "claude" else 0,
-        "awaiting": _awaiting_from_rows(tail_rows) if backend == "claude" else None,
+        "awaiting": _awaiting_from_rows(tail_rows),
     }
     _SUMMARY_CACHE[cache_key] = (stat.st_mtime_ns, stat.st_size, result)
     return dict(result)

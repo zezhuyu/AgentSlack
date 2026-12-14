@@ -31,7 +31,7 @@ test("host resume state is tracked independently by session id", () => {
 test("resume status updates immediately in the list and open session header", () => {
   const sendBranch = app.match(/async function sendMessage\(\) \{([\s\S]*?)\n  if \(pathCommand\)/)?.[1] || "";
   assert.match(sendBranch, /state\.hostResumes\.set\(sessionId, true\);\s*renderUnonboardedHostSessions\(\);\s*renderHostSessionDetails\(session\)/);
-  assert.match(app, /const isResuming = session\.resuming \|\| state\.hostResumes\.has\(session\.session_id\);\s*const status = isResuming \? "Resuming…"/);
+  assert.match(app, /const isResuming = session\.resuming \|\| state\.hostResumes\.has\(session\.session_id\);\s*const status = session\.awaiting \? "Needs you" : isResuming \? "Resuming…"/);
   assert.match(app, /state\.hostResumes\.delete\(sessionId\);[\s\S]*?if \(state\.hostSessionsView\) renderUnonboardedHostSessions\(\);[\s\S]*?await loadAllSessions\(\)/);
 });
 

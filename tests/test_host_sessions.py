@@ -1915,3 +1915,55 @@ def test_unanswered_claude_sdk_prompt_does_not_keep_idle_terminal_running(tmp_pa
     assert "without answering" in detail["resume_hint"]
     procs.append({"command": "claude --resume sdk-turn --print", "cwd": "/tmp/project"})
     assert host_sessions.get_host_session("sdk-turn")["status"] == "Running"
+
+
+def test_codex_async_question_receipt_is_not_an_answer(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    stamp = datetime.now(timezone.utc).isoformat()
+    rows = [
+        {"type": "session_meta", "payload": {"id": "async-test", "cwd": str(tmp_path)}},
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "build"}},
+        {"type": "response_item", "timestamp": stamp, "payload": {"type": "function_call",
+         "name": "request_user_input_async", "call_id": "ask1", "arguments": json.dumps({
+             "questions": [{"title": "What should I build?", "options": ["Dashboard", "Research", "Both"]}]})}},
+        {"type": "response_item", "payload": {"type": "function_call_output", "call_id": "ask1", "output": '{"accepted":true}'}},
+        {"type": "response_item", "payload": {"type": "function_call_output", "call_id": "other", "output": "x" * 150000}},
+        {"type": "response_item", "payload": {"type": "message", "role": "assistant", "phase": "commentary", "content": "Checking."}},
+    ]
+    path = _write_jsonl(tmp_path / "rollout-async-test.jsonl", rows)
+    monkeypatch.setattr(host_sessions, "_session_files", lambda: [(path, "codex")])
+    monkeypatch.setattr(host_sessions, "_child_files", lambda: [])
+    pushes = []
+    monkeypatch.setattr("agent_slack.push.notify_run_finished", lambda *a, **kw: pushes.append(kw))
+    for _ in range(2):
+        host_sessions.HostSessionWatcher(tmp_path).poll_once()
+    assert len(pushes) == 1 and pushes[0]["deep_link"] == "#host=async-test"
+    assert pushes[0]["body"].endswith("What should I build?")
+    assert host_sessions.get_host_session("async-test")["awaiting"]["options"] == ["Dashboard", "Research", "Both"]
+    reply = json.dumps([{"questionItemId": json.dumps(["request_user_input_async", "ask1", 0]),
+                         "question": "What should I build?", "answer": "Both"}])
+    rows.append({"type": "response_item", "payload": {"type": "message", "role": "user",
+                 "content": f"<send_user_message_question_reply>\n{reply}\n</send_user_message_question_reply>"}})
+    _write_jsonl(path, rows)
+    detail = host_sessions.get_host_session("async-test")
+    assert detail["awaiting"] is None
+    assert [m["body"] for m in detail["messages"]][-2:] == ["What should I build?\n- Dashboard\n- Research\n- Both", "Both"]
+
+
+def test_claude_and_codex_question_history_excludes_tool_output(tmp_path):
+    questions = [{"id": "scope", "question": "Scope?", "options": [{"label": "Both"}]}, {"id": "when", "question": "When?"}]
+    rows = [_claude_row("user", "help"), _ask_row("q1", "", [], questions=questions)]
+    assert host_sessions._awaiting_from_rows(rows)["items"][1]["text"] == "When?"
+    result = _tool_result_row("q1")
+    result["toolUseResult"] = {"answers": {"Scope?": "Both", "When?": "Today"}}
+    rows.extend([result, _claude_row("assistant", "Done")])
+    assert [m["body"] for m in host_sessions._claude_messages(tmp_path / "test", rows)[0]] == [
+        "help", "Scope?\n- Both", "Both", "When?", "Today", "Done"]
+    codex = [{"type": "response_item", "payload": {"type": "function_call", "name": "request_user_input",
+              "arguments": json.dumps({"questions": questions}), "call_id": "q1"}}]
+    assert host_sessions._awaiting_from_rows(codex)["questions"] == 2
+    codex.append({"type": "response_item", "payload": {"type": "function_call_output", "call_id": "q1",
+                  "output": json.dumps({"answers": {"scope": {"answers": ["Both"]}, "when": {"answers": ["Today"]}}})}})
+    assert host_sessions._awaiting_from_rows(codex) is None
+    assert [m["body"] for m in host_sessions._codex_messages(tmp_path / "test", codex)[0]] == [
+        "Scope?\n- Both", "Both", "When?", "Today"]

@@ -16,8 +16,9 @@ test("permission cards poll while visible and expose the pending count", () => {
 test("permission content is rendered as text and supports approve and deny", () => {
   assert.match(app, /summary\.textContent = permission\.status === "resolved"/);
   assert.match(app, /cwd\.textContent = permission\.cwd/);
-  assert.match(app, /\[\["Approve", "allow", "permission-approve"\], \["Deny", "deny", "permission-deny"\]\]/);
-  assert.match(app, /method: "POST", body: JSON\.stringify\(\{ decision \}\)/);
+  assert.match(app, /label: "Approve", action: "once"/);
+  assert.match(app, /label: "Deny", action: "deny"/);
+  assert.match(app, /method: "POST", body: JSON\.stringify\(\{ decision, mode \}\)/);
   assert.doesNotMatch(app.match(/function renderPermissions\(\) \{([\s\S]*?)\n\}/)?.[1] || "", /innerHTML/);
   assert.match(app, /\[404, 409\]\.includes\(error\.status\)/);
 });

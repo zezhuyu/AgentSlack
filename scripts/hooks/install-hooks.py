@@ -19,10 +19,16 @@ def config_paths():
 
 def snippets():
     scripts = Path(__file__).resolve().parent
+    done = [{"matcher": "*", "hooks": [{"type": "command", "command": str(scripts / "claude-permission-done.mjs"), "timeout": 10}]}]
     claude = {
-        "hooks": {"PermissionRequest": [{"matcher": "*", "hooks": [{
-            "type": "command", "command": str(scripts / "claude-permission.mjs"), "timeout": 120,
-        }]}]},
+        "hooks": {
+            "PermissionRequest": [{"matcher": "*", "hooks": [{
+                "type": "command", "command": str(scripts / "claude-permission.mjs"), "timeout": 600,
+            }]}],
+            # Close a card that is still waiting after the terminal answered first.
+            "PostToolUse": done,
+            "PostToolUseFailure": done,
+        },
     }
     codex = {
         "hooks": {"PermissionRequest": [{"matcher": "*", "hooks": [{
@@ -40,14 +46,16 @@ def merge(existing, snippet):
     if not isinstance(result["hooks"], dict):
         raise ValueError("hooks must be a JSON object; refusing to replace existing hook data")
     hooks = result["hooks"]
-    entries = hooks.setdefault("PermissionRequest", [])
-    if not isinstance(entries, list):
-        raise ValueError("hooks.PermissionRequest must be a JSON array; refusing to replace existing hook data")
-    command = snippet["hooks"]["PermissionRequest"][0]["hooks"][0]["command"]
-    for entry in entries:
-        if any(item.get("command") == command for item in (entry.get("hooks", []) if isinstance(entry, dict) else []) if isinstance(item, dict)):
-            return result
-    entries.append(snippet["hooks"]["PermissionRequest"][0])
+    for event, additions in snippet["hooks"].items():
+        entries = hooks.setdefault(event, [])
+        if not isinstance(entries, list):
+            raise ValueError(f"hooks.{event} must be a JSON array; refusing to replace existing hook data")
+        command = additions[0]["hooks"][0]["command"]
+        for entry in entries:
+            if any(item.get("command") == command for item in (entry.get("hooks", []) if isinstance(entry, dict) else []) if isinstance(item, dict)):
+                break
+        else:
+            entries.append(additions[0])
     return result
 
 

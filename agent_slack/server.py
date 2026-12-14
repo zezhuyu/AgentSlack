@@ -439,7 +439,7 @@ class _Handler(BaseHTTPRequestHandler):
         if parsed is None:
             return
         path = _versioned_path(path)
-        if path == "/api/hooks/permission":
+        if path in {"/api/hooks/permission", "/api/hooks/permission-done"}:
             if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
                 return self._json({"error": "Content-Length required for hook ingress"}, status=411)
             try:
@@ -466,6 +466,10 @@ class _Handler(BaseHTTPRequestHandler):
             if not expected or not supplied or not secrets.compare_digest(expected, supplied):
                 return self._json({"error": "Hook token required"}, status=401)
             payload = self._read_json_body()
+            if path.endswith("-done"):
+                # PostToolUse: the tool ran, so whatever was waiting on a person for it was answered elsewhere (the terminal).
+                count = permissions.store.finish(payload if isinstance(payload, dict) else {})
+                return self._json({"ok": True, "closed": count})
             source = str(payload.pop("source", "")) if isinstance(payload, dict) else ""
             if source not in {"claude", "codex"}:
                 return self._json({"error": "source must be claude or codex"}, status=400)
@@ -473,12 +477,15 @@ class _Handler(BaseHTTPRequestHandler):
             summary = f"{record['tool_name']}: Permission requested"
             web_push.notify_run_finished(self.manager.data_root, title="Permission needed", body=summary, deep_link=f"#permission={record['request_id']}")
             query = parse_qs(parsed.query)
-            try: wait = min(110.0, max(0.0, float((query.get("wait") or [100])[0])))
+            cap = 540.0 if record["tool_name"] in permissions.INTERACTIVE_TOOLS else 110.0
+            try: wait = min(cap, max(0.0, float((query.get("wait") or [100])[0])))
             except ValueError: wait = 100.0
             deadline = time.monotonic() + wait
             while time.monotonic() < deadline:
                 if permissions.store.wait(record["request_id"], min(0.5, max(0.0, deadline - time.monotonic()))).get("decision") != "none":
                     break
+                if not permissions.store.is_pending(record["request_id"]):
+                    break  # answered in the terminal, cancelled or expired: stop holding the hook
                 if self._client_disconnected():
                     permissions.store.cancel(record["request_id"])
                     return
@@ -492,7 +499,7 @@ class _Handler(BaseHTTPRequestHandler):
             decision = str(payload.get("decision") or "")
             if decision not in {"allow", "deny"}:
                 return self._json({"error": "decision must be allow or deny"}, status=400)
-            status, result = permissions.store.decide(match.group(1), decision, str(payload.get("reason") or ""), payload.get("answers"))
+            status, result = permissions.store.decide(match.group(1), decision, str(payload.get("reason") or ""), payload.get("answers"), str(payload.get("mode") or ""))
             return self._json(result, status=status)
         if path == "/api/auth/setup":
             payload = self._read_json_body()
@@ -611,6 +618,16 @@ class _Handler(BaseHTTPRequestHandler):
                                         str(payload.get("body") or ""), str(payload.get("request_id") or "")))
             except (OSError, ValueError) as exc:
                 return self._json({"error": str(exc)}, status=400)
+        match = re.fullmatch(r"/api/host-sessions/([^/]+)/answer", path)
+        if match:
+            if not self._request_authorized():
+                return self._json({"error": "Authentication required"}, status=401)
+            from .host_answers import answer_question
+            payload = self._read_json_body()
+            try:
+                return self._json(answer_question(match.group(1), payload.get("question_id"), payload.get("answers")))
+            except ValueError as exc:
+                return self._json({"error": str(exc)}, status=409)
         match = re.fullmatch(r"/api/host-sessions/([^/]+)/resume/cancel", path)
         if match:
             try:

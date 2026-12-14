@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import socket
 import struct
 import threading
@@ -46,9 +47,10 @@ class Frame:
 
 
 class WebSocketConnection:
-    """Minimal RFC 6455 server-side connection: no extensions, no fragmentation on send."""
+    """Minimal RFC 6455 connection: no extensions, no fragmentation on send."""
 
-    def __init__(self, raw_socket: socket.socket) -> None:
+    def __init__(self, raw_socket: socket.socket, *, client: bool = False) -> None:
+        self.client = client
         self.socket = raw_socket
         self._buffer = b""
         self._send_lock = threading.Lock()
@@ -82,6 +84,10 @@ class WebSocketConnection:
             header += bytes([126]) + struct.pack("!H", length)
         else:
             header += bytes([127]) + struct.pack("!Q", length)
+        if self.client:
+            mask = os.urandom(4)
+            header = header[:1] + bytes([header[1] | 0x80]) + header[2:] + mask
+            payload = bytes(byte ^ mask[i % 4] for i, byte in enumerate(payload))
         with self._send_lock:
             self.socket.sendall(header + payload)
 
