@@ -1,8 +1,76 @@
-# Agent Slack
+<p align="center">
+  <img src="static/logo.png" width="128" alt="AgentSlack logo">
+</p>
 
-`Agent Slack` is a standalone local desktop/web app that connects to Codex/Claude-style multi-agent projects. Each registered project folder appears as a Slack-style server.
+<h1 align="center">AgentSlack</h1>
 
-It does not modify the host project's codepath. It discovers agent definitions, builds profiles, stores per-agent memory, persists chat history, and relays one native CLI session. A host lead coordinates its own subagents; Agent Slack displays each native result and the final synthesis.
+<p align="center">Run and follow Codex and Claude Code sessions from your Mac, browser, or iPhone.</p>
+
+[Quick start](#quick-start) · [Setup prompt](#set-up-with-an-agent) · [How it works](#how-it-works)
+
+## Quick start
+
+1. [Install the macOS app](#install-a-release-build) or [run from source](#run).
+   Install and sign in to Codex CLI or Claude Code on the machine running AgentSlack.
+2. Open the **Agent** tab and choose an existing terminal session from the sidebar, or select **New session**.
+   For a new session, enter a project folder, choose a provider and model, and send your first message.
+3. Follow progress messages and compact tool previews as the agent works. In a native session,
+   you can pick a model for your next message or queue a follow-up while a turn is running.
+
+For persistent DMs, groups, and meetings with project agents, use **+** in the workspace
+rail to add your project folder. For mobile access, set a web password in **Server Settings**
+on the Mac, open your trusted HTTPS address in Safari, and choose **Add to Home Screen**.
+See the [iOS setup guide](ios/README.md) for the native app.
+
+### Screenshots
+
+The desktop and mobile web views below show the current interface with sample session data.
+
+| Desktop | iPhone-sized web app |
+| --- | --- |
+| <img src="docs/images/desktop-session.png" width="720" alt="AgentSlack desktop with a native session, intermediate updates, and tool previews"> | <img src="docs/images/mobile-session.png" width="240" alt="AgentSlack mobile chat with intermediate updates and the Working tool preview"> |
+
+## Set up with an agent
+
+Paste this into a Codex or Claude Code session on the machine where you want to run AgentSlack.
+Replace the two paths first.
+
+```text
+Set up AgentSlack for me. The AgentSlack checkout is <AGENTSLACK_REPO_PATH>
+and the project I want to work on is <PROJECT_FOLDER>.
+
+1. Read the AgentSlack README and check whether the desktop app or a local
+   backend is already running. Verify that Codex CLI or Claude Code is available.
+   If sign-in needs my interaction, tell me exactly which prompt to complete.
+2. Open the installed macOS app if available. Otherwise, start the checkout
+   using the README's local run instructions. Bind it to localhost and verify
+   the app responds. Reuse an existing healthy installation if possible.
+3. Help me open the project folder and start or select a native session.
+   Use “Summarize the project structure without editing files” as the first
+   message. Confirm that the session shows a reply.
+4. Report the app URL, provider, project folder, and any setup step that
+   still needs my input. Keep LAN access and remote connectors opt-in.
+```
+
+If you are configuring a ChatGPT Project with the connector already enabled,
+use the [AgentSlack project instructions](docs/chatgpt-agent-slack-project-prompt.md)
+with that project's exact workspace key.
+
+## How it works
+
+```mermaid
+flowchart LR
+    Desktop[macOS app] --> Backend[Local AgentSlack backend]
+    Web[Browser or iPhone] --> Backend
+    ChatGPT[ChatGPT] -. Optional MCP tunnel .-> Backend
+    Backend --> CLI[Codex CLI or Claude Code]
+    CLI --> Project[Local project folder]
+    CLI --> Transcript[Native session transcript]
+    Transcript --> Backend
+```
+
+The backend runs on your machine. It reads native transcripts for session history and progress.
+Project workspaces also provide persistent chats, agent profiles, and shared project memory.
 
 ### Choosing the agent and model for a chat
 
@@ -30,20 +98,13 @@ New chats and chats with no agent reply yet can choose Codex or Claude Code and 
 
 ## Run
 
-From the repo root:
+From the AgentSlack checkout, run the local server with Python 3:
 
 ```bash
-source .venv/bin/activate
-python subsystems/agent_slack/run.py \
-  --project-root "$PWD" \
-  --port 8899
+python3 run.py --project-root "/path/to/your/project" --host 127.0.0.1 --port 8899
 ```
 
-Then open:
-
-```text
-http://127.0.0.1:8899
-```
+Open [http://127.0.0.1:8899](http://127.0.0.1:8899) and follow first-run sign-in setup.
 
 Set `AGENT_SLACK_IP` and `AGENT_SLACK_PORT` to choose the listener address and
 port. `AGENT_SLACK_HOST` is also accepted as an alias for `AGENT_SLACK_IP`.
@@ -427,10 +488,10 @@ Daemon mode stores state under `subsystems/agent_slack/data/` by default. Deskto
 
 ## Generic use on other projects
 
-Copy the `subsystems/agent_slack/` folder into another project and run:
+From your AgentSlack checkout, point the server at the project you want to use:
 
 ```bash
-python subsystems/agent_slack/run.py --project-root "$PWD" --host 127.0.0.1 --port 8899
+python3 run.py --project-root "/path/to/your/project" --host 127.0.0.1 --port 8899
 ```
 
 If the target project uses Claude/Codex-style markdown agent definitions, the app will discover them automatically.
