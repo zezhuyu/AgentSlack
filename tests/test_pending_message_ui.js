@@ -245,3 +245,24 @@ test('a busy legacy server cannot accept a later follow-up ahead of the local qu
   assert.deepEqual(posted, ['a']);
   assert.ok(items.every(item => item.queued && !item.failed));
 });
+
+test('slow native transcript reads render before a burst of updates refreshes again', async () => {
+  const calls = [];
+  const state = { hostSessionId: 's1' };
+  const context = { state, document: { hidden: false }, hostDetailRefreshes: new Map(),
+    openHostSession: () => new Promise(resolve => calls.push(resolve)) };
+  vm.runInNewContext('async ' + extractFunction('refreshHostDetail'), context);
+  const read = context.refreshHostDetail('s1');
+  await context.refreshHostDetail('s1');
+  await context.refreshHostDetail('s1');
+  assert.equal(calls.length, 1);
+  calls[0]();
+  await new Promise(setImmediate);
+  assert.equal(calls.length, 2);
+  await context.refreshHostDetail('s1');
+  state.hostSessionId = 's2';
+  calls[1]();
+  await read;
+  assert.equal(calls.length, 2);
+  assert.equal(context.hostDetailRefreshes.size, 0);
+});

@@ -331,7 +331,11 @@ def _resume_event(session_id: str, payload: dict[str, Any]) -> None:
     text = ""
     assistant = False
     result_id = ""
-    if kind == "stream_event":
+    if payload.get("parent_tool_use_id") or payload.get("isSidechain") or payload.get("isMeta"):
+        return
+    if kind == "claude_transcript_text":
+        text, assistant = payload["text"], True
+    elif kind == "stream_event":
         event = payload.get("event") or {}
         delta = event.get("delta") or {}
         if delta.get("type") == "text_delta":
@@ -339,7 +343,7 @@ def _resume_event(session_id: str, payload: dict[str, Any]) -> None:
     elif kind == "assistant":
         message = payload.get("message") or {}
         content = message.get("content") or []
-        text = "".join(str(item.get("text") or "") for item in content if isinstance(item, dict) and item.get("type") == "text")
+        text = _display_transcript_text(_text(content), "assistant")
         assistant = True
     elif kind == "result":
         result_id = str(payload.get("session_id") or "")
@@ -385,6 +389,8 @@ def _resume_event(session_id: str, payload: dict[str, Any]) -> None:
         state = _RESUMES.get(session_id)
         if not state or state.get("status") != "running":
             return
+        if kind == "claude_transcript_text" and state.get("partial_text"):
+            text = "\n\n" + text
         if assistant and kind in {"assistant", "result", "item.updated", "item.completed"}:
             previous = str(state.get("partial_text") or "")
             if text.startswith(previous):
@@ -551,9 +557,15 @@ def _live_claude_turn(path: Path, session_id: str, body: str) -> dict[str, Any] 
             message = row.get("message") or {}
             if row.get("type") == "user" and _text(message.get("content")) and not row.get("isMeta"):
                 raise ValueError("Another terminal turn started. Check the transcript before retrying.")
-            if row.get("type") == "assistant" and message.get("stop_reason") == "end_turn":
-                reply = _text(message.get("content"))
-                _resume_event(session_id, row)
+            if row.get("type") != "assistant" or row.get("isMeta") or row.get("parent_tool_use_id"):
+                continue
+            # Claude can repeat the stop reason on thinking and text blocks.
+            # Only public text should wake the UI or finish the attached turn.
+            reply = _display_transcript_text(_text(message.get("content")), "assistant")
+            if not reply:
+                continue
+            _resume_event(session_id, {"type": "claude_transcript_text", "text": reply})
+            if message.get("stop_reason") in {"end_turn", "stop_sequence"}:
                 return {"session_id": session_id, "reply": reply}
     raise ValueError("Timed out waiting for Claude. The terminal session may still be working.")
 
@@ -686,21 +698,54 @@ _QUEUE_SYSTEM_PREFIXES = ("<task-notification", "<system-reminder", "<local-comm
 
 def _queue_from_rows(rows: list[dict[str, Any]]) -> list[dict[str, str]]:
     pending: list[dict[str, str]] = []
+    dequeued = 0
+
+    def apply_dequeues() -> None:
+        nonlocal dequeued
+        del pending[:dequeued]
+        dequeued = 0
+
     for row in rows:
-        if row.get("type") != "queue-operation":
-            continue
-        operation, content = row.get("operation"), str(row.get("content") or "")
-        if operation == "enqueue":
-            pending.append({"content": content, "at": str(row.get("timestamp") or "")})
-        elif operation == "dequeue":
-            if pending:
-                pending.pop(0)
-        elif operation == "remove":
-            index = next((i for i, item in enumerate(pending) if item["content"] == content), None)
-            if index is not None:
-                pending.pop(index)
-        elif operation in {"popAll", "clear"}:
-            pending.clear()
+        kind = row.get("type")
+        if kind == "queue-operation":
+            operation = row.get("operation")
+            content = str(row.get("content") or "")
+            if operation == "dequeue":
+                dequeued = min(dequeued + 1, len(pending))
+                continue
+            apply_dequeues()
+            if operation == "enqueue":
+                pending.append({"content": content, "at": str(row.get("timestamp") or "")})
+            elif operation == "remove":
+                index = next((i for i, item in enumerate(pending) if item["content"] == content), None)
+                if index is not None:
+                    pending.pop(index)
+            elif operation in {"popAll", "clear"}:
+                pending.clear()
+        elif dequeued and not row.get("isSidechain"):
+            message = row.get("message") or {}
+            if kind == "user" and not row.get("isMeta"):
+                body = _text(message.get("content")).strip()
+                if body:
+                    # Queue events can omit a removal for older system messages.
+                    # Use the delivered prompt to identify the entry before falling back to FIFO.
+                    index = next((i for i, item in enumerate(pending) if item["content"].strip() == body), None)
+                    if index is not None:
+                        pending.pop(index)
+                        if row.get("queueTranscriptOnly") and body.startswith(_QUEUE_SYSTEM_PREFIXES):
+                            # An observed notification can skip old internal entries that
+                            # Claude never dequeued. Keep earlier human prompts in order.
+                            pending[:index] = [
+                                item for item in pending[:index]
+                                if item["content"].strip()
+                                and not item["content"].lstrip().startswith(_QUEUE_SYSTEM_PREFIXES)
+                            ]
+                        dequeued -= 1
+                    else:
+                        apply_dequeues()
+            elif kind == "assistant" or (kind == "system" and row.get("subtype") == "turn_duration"):
+                apply_dequeues()
+    apply_dequeues()
     visible = [item for item in pending if item["content"].strip() and not item["content"].lstrip().startswith(_QUEUE_SYSTEM_PREFIXES)]
     return [{"id": hashlib.sha1(f"{item['at']}|{item['content']}".encode("utf-8")).hexdigest()[:12],
              "content": item["content"].strip()[:500], "at": item["at"]} for item in visible[-10:]]
@@ -978,6 +1023,7 @@ def _summary(path: Path, backend: str) -> dict[str, Any] | None:
         prompts: list[str] = []
         preview = ""
         running = False
+        sdk_prompt = False
         session_meta_seen = False
         head_rows = []
         for line in head.splitlines():
@@ -1034,6 +1080,9 @@ def _summary(path: Path, backend: str) -> dict[str, Any] | None:
                 running = False  # the user stopped the turn; nothing is working any more
             elif latest_turn_message:
                 if latest_turn_message.get("type") == "user":
+                    sdk_prompt = (latest_turn_message.get("entrypoint") == "sdk-cli"
+                                  and latest_turn_message.get("promptSource") == "sdk"
+                                  and not latest_turn_message.get("queueTranscriptOnly"))
                     running = time.time() - stat.st_mtime < 15 * 60
                 else:
                     # Real transcripts record "tool_use" while a tool call is in flight and "end_turn" when the
@@ -1078,6 +1127,7 @@ def _summary(path: Path, backend: str) -> dict[str, Any] | None:
         "updated_at": updated,
         "available": Path(cwd).is_dir(),
         "running_hint": bool(running),
+        "sdk_prompt": sdk_prompt,
         "updated_epoch": stat.st_mtime,
         "queued_count": len(_queue_from_rows(tail_rows)) if backend == "claude" else 0,
         "awaiting": _awaiting_from_rows(tail_rows) if backend == "claude" else None,
@@ -1129,6 +1179,10 @@ def _agent_process_alive(summary: dict[str, Any]) -> bool:
     for proc in _live_agent_processes():
         if proc["command"] == "unknown" or (sid and sid in proc["command"]):
             return True
+        # An idle interactive terminal in the same directory cannot be the
+        # headless process that submitted this SDK prompt.
+        if summary.get("sdk_prompt"):
+            continue
         if root and proc["cwd"] and proc["cwd"] == root:
             return True
     return False
@@ -1141,12 +1195,13 @@ def _is_stopped(summary: dict[str, Any]) -> bool:
 
 def _public_summary(summary: dict[str, Any]) -> dict[str, Any]:
     """Project cached metadata into a fresh public summary with live status."""
-    result = {key: value for key, value in summary.items() if key not in {"running_hint", "updated_epoch", "status", "resuming"}}
+    result = {key: value for key, value in summary.items() if key not in {"running_hint", "updated_epoch", "status", "resuming", "sdk_prompt"}}
     resuming = _is_resuming(str(summary["session_id"]))
     fresh = time.time() - float(summary.get("updated_epoch") or 0) < 15 * 60
     stopped = _is_stopped(summary)
     idle = time.time() - float(summary.get("updated_epoch") or 0)
-    if summary.get("running_hint") and not resuming and not stopped and idle > LIVENESS_IDLE_SECONDS \
+    if summary.get("running_hint") and not resuming and not stopped and fresh \
+            and (summary.get("sdk_prompt") or idle > LIVENESS_IDLE_SECONDS) \
             and not _agent_process_alive(summary):
         stopped = True  # the transcript says "mid-turn" but no agent process exists for it any more
     result["status"] = "Running" if (summary.get("running_hint") and fresh and not stopped) or resuming else "History"
@@ -1405,7 +1460,10 @@ def get_host_session(session_id: str) -> dict[str, Any] | None:
         if size_info["large"]:
             hints.append(f"Large session ({size_info['size_mb']:.0f} MB): resuming can take a few minutes.")
         incomplete = public["status"] != "Running" and _last_turn_incomplete(path, backend, rows)
-        if incomplete:
+        if summary.get("sdk_prompt") and public["status"] != "Running":
+            incomplete = True
+            hints.insert(0, "Claude exited without answering the last message. Ask it to answer the previous question or review the transcript before retrying.")
+        elif incomplete:
             hints.append("This session ended mid-task; the agent may continue that work before answering.")
         queued = _claude_queue(path, rows) if backend == "claude" and public["status"] == "Running" else []
         return {**public, **size_info, "resuming": _is_resuming(session_id), "resume_hint": " ".join(hints), "last_turn_incomplete": incomplete,
@@ -1835,14 +1893,15 @@ def _resume_host_session(session_id: str, body: str, model: str = "") -> dict[st
     _RESUME_CONTEXT.diagnostics.update(
         cwd=run_cwd, argv=["[REDACTED]" if arg == body else arg for arg in command]
     )
+    start_offset = path.stat().st_size if backend == "claude" and path.is_file() else 0
     result = _run_resume_cli(command, run_cwd, run_env, session_id)
     if backend == "claude" and _release_idle_claude(executable, session_id, result):
         result = _run_resume_cli(command, run_cwd, run_env, session_id)
     _RESUME_CONTEXT.diagnostics.update(exit_code=result.returncode, stderr_tail=(result.stderr or "")[-300:])
-    return _native_reply(backend, result, session_id, path)
+    return _native_reply(backend, result, session_id, path, start_offset)
 
 
-def _native_reply(backend, result, session_id, path=None):
+def _native_reply(backend, result, session_id, path=None, start_offset=0):
     resumed_id = session_id
     if _resume_failed(backend, result):
         message, detail = _explain_resume_failure(backend, result)
@@ -1872,7 +1931,9 @@ def _native_reply(backend, result, session_id, path=None):
                         streamed = [text]
             reply = "".join(streamed).strip()
         if not reply and path:
-            reply = _last_transcript_assistant(path, backend)
+            reply = _last_transcript_assistant(path, backend, start_offset)
+        if not reply:
+            raise ValueError("Claude exited without answering. Check the transcript before retrying. Queued follow-ups were stopped.")
         if response:
             resumed_id = str(response.get("session_id") or session_id)
         else:
@@ -1904,12 +1965,19 @@ def _native_reply(backend, result, session_id, path=None):
     return result_data
 
 
-def _last_transcript_assistant(path: Path, backend: str) -> str:
+def _last_transcript_assistant(path: Path, backend: str, start_offset: int = 0) -> str:
     for key in [key for key in _TRANSCRIPT_CACHE if key.startswith(f"{path}\0")]:
         _TRANSCRIPT_CACHE.pop(key, None)
     try:
         if backend == "claude":
-            messages = _claude_messages(path)[0]
+            # Only the new turn may supply a missing CLI result.
+            added = path.stat().st_size - start_offset
+            if added <= 0:
+                return ""
+            with path.open("rb") as transcript:
+                transcript.seek(start_offset + max(0, added - _TRANSCRIPT_LIMIT))
+                rows = _parse_transcript_bytes(transcript.read(_TRANSCRIPT_LIMIT))
+            messages = _claude_messages(path, rows)[0]
         else:
             messages = _codex_messages(path)[0]
     except (OSError, ValueError):

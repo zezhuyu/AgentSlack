@@ -58,7 +58,7 @@ test("native working bar previews tools separately from assistant messages", () 
   assert.equal(list.children[1].children[1].textContent, "Read: src/app.js");
   assert.match(list.children[1].className, /step-running/);
   assert.equal(createHostProgress().children[0].children[1].textContent, "Working…");
-  assert.match(app, /session.status === "Running".*createHostProgress\(session.progress\)/);
+  assert.match(app, /syncHostProgress\(activeSession\)/);
   assert.match(app, /child.status === "running".*createHostProgress\(child.progress\)/);
 });
 
@@ -119,4 +119,37 @@ test("progress renderer shows the latest four, expands safely, and clears its ti
   assert.deepEqual(cleared, [17]);
   assert.equal(stream.elapsedTimer, null);
   assert.equal(stream.progressPanel, null);
+});
+
+test("native polling restores one Working bar without a transcript change", () => {
+  const { Element, createHostProgress } = progressDom();
+  const messages = new Element("div");
+  messages.querySelector = () => messages.children.find(child => !child.removed);
+  Object.assign(messages, { scrollHeight: 900, scrollTop: 100, clientHeight: 400 });
+  const state = { hostResumes: new Map(), hostSessionId: "a" };
+  const sync = vm.runInNewContext(extractFunction("syncHostProgress") + "\nsyncHostProgress",
+    { state, $: () => messages, createHostProgress });
+  const session = { session_id: "a", status: "Running", progress: [] };
+  sync(session);
+  sync(session);
+  assert.equal(messages.children.length, 1);
+  assert.equal(messages.scrollTop, 100);
+  messages.querySelector().remove();
+  messages.scrollTop = 500;
+  sync(session);
+  assert.equal(messages.scrollTop, 900);
+  assert.equal(messages.querySelector().children[0].children[1].textContent, "Working…");
+  sync({ ...session, awaiting: { kind: "plan" } });
+  assert.equal(messages.querySelector(), undefined);
+  state.hostSubagentId = "child";
+  sync(session);
+  assert.equal(messages.querySelector(), undefined);
+  state.hostSubagentId = null;
+  session.status = "History";
+  state.hostResumes.set("a", true);
+  sync(session);
+  assert.ok(messages.querySelector());
+  state.hostResumes.clear();
+  sync(session);
+  assert.equal(messages.querySelector(), undefined);
 });

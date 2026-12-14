@@ -331,13 +331,19 @@ def test_claude_empty_result_uses_last_transcript_assistant_and_never_raw_json(t
         "session_id": session_id, "available": True, "project_root": str(tmp_path),
     })
     monkeypatch.setattr(host_sessions.shutil, "which", lambda _name: "/usr/bin/claude")
-    monkeypatch.setattr(host_sessions, "_run_resume_cli", lambda *_args: _done(0,
-        '{"type":"system","subtype":"hook_started","hook_name":"SessionStart"}\n'
-        '{"type":"result","result":""}\n', ""))
+    def run(*args):
+        with transcript.open("a") as output:
+            for row in [_claude_row("user", "continue"), _claude_row("assistant", "new reply")]:
+                output.write(json.dumps(row) + "\n")
+        return _done(0, '{"type":"result","result":""}\n', "")
+    monkeypatch.setattr(host_sessions, "_run_resume_cli", run)
 
     result = host_sessions.resume_host_session(session_id, "continue")
 
-    assert result == {"reply": "last assistant text", "session_id": session_id}
+    assert result == {"reply": "new reply", "session_id": session_id}
+    monkeypatch.setattr(host_sessions, "_run_resume_cli", lambda *_: _done(0, '{"type":"result","result":""}', ""))
+    with pytest.raises(ValueError, match="without answering"):
+        host_sessions.resume_host_session(session_id, "another question")
     assert "hook_started" not in result["reply"]
 
 
@@ -366,6 +372,10 @@ def test_hook_only_and_empty_result_returns_friendly_empty_reply(tmp_path: Path,
     cli.chmod(0o755)
     monkeypatch.setattr(host_sessions.shutil, "which", lambda _name: str(cli))
 
+    if backend == "claude":
+        with pytest.raises(ValueError, match="without answering"):
+            host_sessions.resume_host_session(session_id, "continue")
+        return
     result = host_sessions.resume_host_session(session_id, "continue")
 
     assert result["empty_reply"] is True
@@ -1843,3 +1853,65 @@ def test_custom_tool_labels_describe_actions_without_arguments(tmp_path, source,
         {"type": "response_item", "payload": {"type": "custom_tool_call", "name": "exec", "input": source}},
     ]
     assert host_sessions._progress(tmp_path / "unused", "codex", rows)[0]["label"] == expected
+
+
+def test_claude_queue_matches_delivered_prompt_despite_stale_notifications():
+    rows = [
+        _queue_row("enqueue", "<task-notification>old notification</task-notification>"),
+        _queue_row("enqueue", "hi"),
+        _queue_row("dequeue"),
+        _claude_row("user", "hi"),
+        _claude_row("assistant", "Hello"),
+        _queue_row("enqueue", "show me the tasks status"),
+        _queue_row("dequeue"),
+        _claude_row("user", "show me the tasks status"),
+        _claude_row("assistant", "The tasks are complete."),
+    ]
+    assert host_sessions._queue_from_rows(rows) == []
+
+
+def test_claude_queue_preserves_repeated_prompt_still_waiting():
+    rows = [
+        _queue_row("enqueue", "again"),
+        _queue_row("enqueue", "again"),
+        _queue_row("enqueue", "later"),
+        _queue_row("dequeue"),
+        _claude_row("user", "again"),
+        _claude_row("user", "later", isSidechain=True),
+        _claude_row("assistant", "Working"),
+    ]
+    assert [q["content"] for q in host_sessions._queue_from_rows(rows)] == ["again", "later"]
+
+
+def test_claude_queue_replays_retry_after_transcript_only_notification():
+    old_notification = "<task-notification>previous turn</task-notification>"
+    notification = "<task-notification>session restored</task-notification>"
+    rows = [
+        _queue_row("enqueue", old_notification),
+        _queue_row("enqueue", notification),
+        _queue_row("enqueue", "Try again"),
+        _queue_row("dequeue"),
+        _claude_row("user", notification, queueTranscriptOnly=True),
+        {"type": "data-flow-incomplete"},
+        _queue_row("dequeue"),
+        {"type": "last-prompt", "lastPrompt": "Go"},
+        _queue_row("enqueue", "still waiting"),
+    ]
+    assert [q["content"] for q in host_sessions._queue_from_rows(rows)] == ["still waiting"]
+
+
+def test_unanswered_claude_sdk_prompt_does_not_keep_idle_terminal_running(tmp_path, monkeypatch):
+    path = _write_jsonl(tmp_path / "sdk-turn.jsonl", [
+        _claude_row("user", "what next?", entrypoint="sdk-cli", promptSource="sdk"),
+        {"type": "api-request"}, {"type": "cost-state"},
+    ])
+    monkeypatch.setattr(host_sessions, "_session_files", lambda: [(path, "claude")])
+    monkeypatch.setattr(host_sessions, "_child_files", lambda: [])
+    procs = [{"command": "claude", "cwd": "/tmp/project"}]
+    monkeypatch.setattr(host_sessions, "_live_agent_processes", lambda: procs)
+    detail = host_sessions.get_host_session("sdk-turn")
+    assert detail["status"] == "History"
+    assert detail["last_turn_incomplete"]
+    assert "without answering" in detail["resume_hint"]
+    procs.append({"command": "claude --resume sdk-turn --print", "cwd": "/tmp/project"})
+    assert host_sessions.get_host_session("sdk-turn")["status"] == "Running"

@@ -82,7 +82,8 @@ test("host session polling reloads changed messages while preserving reading pos
   assert.match(app, /state\.currentChatUpdatedAt !== \(activeSession\.updated_at \|\| null\)/);
   assert.match(app, /activeSession\.size_bytes !== undefined && state\.currentChatSize !== activeSession\.size_bytes/);
   assert.match(app, /const cached = state\.hostSessionDetails\.get\(sessionId\);\s*if \(cached && !preserveScroll && !cached\.resuming\) renderHostSession\(cached/);
-  assert.match(app, /openHostSession\(activeSession\.session_id, \{ preserveScroll: true \}\)/);
+  assert.match(app, /refreshHostDetail\(activeSession\.session_id\)/);
+  assert.match(app, /async function refreshHostDetail[\s\S]*?await openHostSession\(sessionId, \{ preserveScroll: true \}\)/);
   assert.match(app, /messages\.scrollTop = preserveScroll && !followLatest \? previousScrollTop : messages\.scrollHeight/);
   assert.match(app, /if \(requestId !== state\.hostSessionOpenRequest \|\| \(!state\.hostSessionsView && !state\.activeServerId\)\) return/);
 });

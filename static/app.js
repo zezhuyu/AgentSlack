@@ -439,12 +439,13 @@ async function loadAllSessions() {
       if (activeSession) {
         renderHostSessionDetails(activeSession);
         syncHostComposer(activeSession);
+        syncHostProgress(activeSession);
         if (state.hostSubagentId) {
           await openHostSubagent(activeSession.session_id, state.hostSubagentId);
         } else if (state.hostMessagesStatus !== activeSession.status
           || state.currentChatUpdatedAt !== (activeSession.updated_at || null)
           || (activeSession.size_bytes !== undefined && state.currentChatSize !== activeSession.size_bytes)) {
-          await openHostSession(activeSession.session_id, { preserveScroll: true });
+          await refreshHostDetail(activeSession.session_id);
         }
       }
     }
@@ -505,7 +506,7 @@ function renderHostSessionDetails(session) {
   setHostMode(true);
   syncTurnModel(session);
   const isResuming = session.resuming || state.hostResumes.has(session.session_id);
-  const status = isResuming ? "Resuming…" : session.status === "Running" ? "Running" : "Idle";
+  const status = isResuming ? "Resuming…" : session.awaiting ? "Needs you" : session.status === "Running" ? "Working…" : "Idle";
   state.hostSessionStatus = session.status || "History";
   $("chatMembers").textContent = `${status} · ${session.project_name} · ${session.agent_type} · ${session.session_id}`;
 }
@@ -593,6 +594,23 @@ function createHostProgressStep(step) {
 // Assistant commentary is already visible as chat text; the progress list only shows actions.
 function progressActions(steps) {
   return steps.filter((step) => step.kind !== "text" && step.kind !== "commentary");
+}
+
+// Resume polling can finish while the terminal is still processing a turn.
+// Reconcile even when no new transcript bytes arrive.
+function syncHostProgress(session) {
+  if (state.hostSubagentId || state.hostSessionId !== session.session_id) return;
+  const messages = $("messages");
+  const panel = messages.querySelector(".native-progress");
+  const busy = session.status === "Running" || session.resuming || state.hostResumes.has(session.session_id);
+  if (!busy || session.awaiting) {
+    panel?.remove();
+    return;
+  }
+  if (panel) return;
+  const followLatest = messages.scrollHeight - messages.scrollTop - messages.clientHeight < 80;
+  messages.appendChild(createHostProgress(session.progress));
+  if (followLatest) messages.scrollTop = messages.scrollHeight;
 }
 
 function createHostProgress(steps = []) {
@@ -862,7 +880,7 @@ function renderHostSession(session, sessionId, requestId, preserveScroll) {
     state.hostResumes.set(session.session_id, true);
     void resumeHostSessionInBackground(session.session_id, "", { attach: true });
   }
-  if (session.status === "Running" && !session.awaiting) messages.appendChild(createHostProgress(session.progress));
+  syncHostProgress(session);
   if (session.status === "Running" && session.queued?.length) renderHostQueue(session.queued);
   if (session.awaiting) renderHostAwaiting(session.awaiting);
   messages.scrollTop = preserveScroll && !followLatest ? previousScrollTop : messages.scrollHeight;
@@ -1023,17 +1041,35 @@ function renderHostResumeProgress(sessionId, status) {
 // A failed poll (network blip, phone tab suspended, proxy 5xx) says nothing about the run: the CLI keeps
 // working on the server. Only a status the server reports (failed / cancelled) ends the wait.
 const RESUME_POLL_TOLERANCE = 30;
-let transcriptRefreshPending = false;
+// Polls and streamed text can arrive faster than a large transcript loads.
+// Let the current read render, then fetch one more snapshot if needed.
+const hostDetailRefreshes = new Map();
+async function refreshHostDetail(sessionId) {
+  const pending = hostDetailRefreshes.get(sessionId);
+  if (pending) {
+    pending.again = true;
+    return;
+  }
+  const refresh = {};
+  hostDetailRefreshes.set(sessionId, refresh);
+  try {
+    do {
+      refresh.again = false;
+      await openHostSession(sessionId, { preserveScroll: true });
+    } while (refresh.again && state.hostSessionId === sessionId && !state.hostSubagentId && !document.hidden);
+  } finally {
+    hostDetailRefreshes.delete(sessionId);
+  }
+}
+
+const transcriptTimers = new Set();
 function refreshActiveTranscript(sessionId) {
-  if (transcriptRefreshPending || state.hostSessionId !== sessionId) return;
-  transcriptRefreshPending = true;
-  setTimeout(async () => {
-    try {
-      if (!document.hidden && state.hostSessionId === sessionId && !state.hostSubagentId && state.hostResumes.has(sessionId)) {
-        await openHostSession(sessionId, { preserveScroll: true });
-      }
-    } finally {
-      transcriptRefreshPending = false;
+  if (transcriptTimers.has(sessionId) || state.hostSessionId !== sessionId) return;
+  transcriptTimers.add(sessionId);
+  setTimeout(() => {
+    transcriptTimers.delete(sessionId);
+    if (!document.hidden && state.hostSessionId === sessionId && !state.hostSubagentId && state.hostResumes.has(sessionId)) {
+      void refreshHostDetail(sessionId);
     }
   }, 500);
 }
@@ -1279,7 +1315,7 @@ async function resumeHostSessionInBackground(sessionId, body, options) {
     if (forkedSessionId) state.hostResumes.delete(forkedSessionId);
     state.hostResumeAliases.delete(sessionId);
     if (state.hostSessionId === sessionId || state.hostSessionId === forkedSessionId) {
-      if (!state.hostSubagentId) $("messages").querySelector?.(".native-progress")?.remove();
+      if (!state.hostSubagentId && state.hostSessionStatus !== "Running") $("messages").querySelector?.(".native-progress")?.remove();
       $("stopRunBtn").hidden = true;
       $("stopRunBtn").disabled = false;
     }
@@ -3154,7 +3190,7 @@ async function sendMessage() {
     renderUnonboardedHostSessions();
     renderHostSessionDetails(session);
     syncHostComposer(session);
-    $("messages").appendChild(createHostProgress());
+    syncHostProgress(session);
     $("messages").scrollTop = $("messages").scrollHeight;
     void resumeHostSessionInBackground(sessionId, body, { requestId });
     return;
