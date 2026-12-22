@@ -1054,3 +1054,38 @@ def test_successful_task_result_wins_cancel_race(tmp_path: Path, monkeypatch) ->
 
     assert [event["type"] for event in remaining[:2]] == ["delta", "agent_completed"]
     assert remaining[0]["text"] == "Completed before the stop took effect."
+
+
+def test_steered_project_stream_waits_for_pending_input_before_closing(tmp_path, monkeypatch):
+    runner = CliOrchestrator("Host", tmp_path)
+    runner.backend, runner.executable = "claude", "claude"
+
+    class FakeProcess:
+        stdin = io.StringIO()
+
+        @property
+        def stdout(self):
+            return self.events()
+
+        def events(self):
+            assert runner.steer_run("r", {"body": "follow-up", "author_label": "You"})
+            uid = json.loads(self.stdin.getvalue().splitlines()[-1])["uuid"]
+            yield json.dumps({"type": "command_lifecycle", "state": "queued", "command_uuid": uid})
+            yield json.dumps({"type": "result", "result": "first"})
+            assert not self.stdin.closed
+            yield json.dumps({"type": "command_lifecycle", "state": "started", "command_uuid": uid})
+            yield json.dumps({"type": "result", "result": "second"})
+            assert self.stdin.closed
+
+        def wait(self):
+            return 0
+
+    monkeypatch.setattr(runner, "_start_claude_process", lambda command: FakeProcess())
+    monkeypatch.setattr("agent_slack.orchestrator._send_vibebridge_audio", lambda text: None)
+    events = list(runner.stream_agent_reply(
+        agent={"agent_id": "coordinator", "name": "coordinator", "title": "Coordinator"},
+        chat={"title": "Chat"}, transcript=[{"author_label": "You", "body": "Start"}],
+        memory={}, run_id="r",
+    ))
+    assert [e["text"] for e in events if e["type"] == "delta"] == ["second"]
+    assert not runner.has_active_runs

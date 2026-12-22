@@ -9,6 +9,8 @@ import select
 import socket
 import sys
 import time
+import threading
+from concurrent.futures import Future
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -19,6 +21,7 @@ from .realtime.protocol import ConnectionClosed, WebSocketConnection, handshake_
 from .realtime.session import VoiceSession
 from .mcp_server import AgentSlackMCP, handle_jsonrpc, get_host_remote_setting, set_host_remote_setting
 from .auth import AuthStore, REMEMBER_SECONDS
+from .app import UploadStore, SteerUnavailable
 from .servers import AgentServerManager
 from .host_sessions import (
     _final_fingerprint, _session_files, _summary, get_host_session, get_host_subagent, is_subagent_session, host_session_resume_status,
@@ -249,16 +252,38 @@ class _Handler(BaseHTTPRequestHandler):
         return f"agent_slack_session={token}; HttpOnly; SameSite=Strict; Path={self._cookie_path}; Max-Age={max_age}{secure}"
 
     def do_GET(self) -> None:  # noqa: N802
+        started = time.monotonic()
+        outcome = "error"
+        self._read_route = "other"
+        try:
+            self._serve_get()
+            outcome = "complete"
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+            outcome = "disconnected"
+        finally:
+            elapsed = time.monotonic() - started
+            if elapsed >= 1 or outcome != "complete":
+                stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+                print(f"{stamp} [performance] GET {self._read_route} {outcome} {elapsed:.3f}s",
+                      file=sys.stderr, flush=True)
+
+    def _serve_get(self):
         parsed, path = self._prepare_path()
         if parsed is None:
             return
         path = _versioned_path(path)
+        if path.startswith("/api/"):
+            # Never log query parameters, names, session IDs, or arbitrary paths.
+            category = path.split("/")[2]
+            if category in {"health", "auth", "servers", "host-sessions", "permissions", "agents", "chats", "runs"}:
+                self._read_route = "/api/" + category + ("/*" if path.count("/") > 2 else "")
         if path == "/api/auth/verify":
             if not self._request_authorized():
                 return self._json({"error": "Authentication required"}, status=401)
             return self._json({"ok": True})
         if path == "/api/auth/status":
-            result = self.auth.status()
+            result = {**self.auth.status(), "authenticated": self._request_authorized()}
             if self._is_desktop_request() and not result["password_set"]:
                 result["setup_token"] = self.auth.data.get("setup_token")
             return self._json(result)
@@ -294,17 +319,23 @@ class _Handler(BaseHTTPRequestHandler):
             return self._json(_openapi_document())
         if path == "/api/health":
             requested_server_id = self.headers.get("X-Agent-Slack-Server", "").strip()
+            servers = self.manager.list_servers(background=True)
+            target_id = requested_server_id or self.manager.active_server_id
+            active = next((item for item in servers if item["server_id"] == target_id), None)
+            if requested_server_id and not active:
+                return self._json({"error": "Server not found"}, status=404)
             try:
-                active = self.manager.summary_for(requested_server_id) if requested_server_id else self.manager.active_summary()
-            except KeyError as exc:
-                return self._json({"error": str(exc).strip("'")}, status=404)
-            architecture = self._active_app().architecture_summary() if active and active["available"] else None
+                architecture = self._active_app().architecture_summary() if active and active["available"] else None
+            except (OSError, ValueError) as exc:
+                architecture = None
+                if active and (isinstance(exc, FileNotFoundError) or str(exc).startswith("Agent system folder is unavailable:")):
+                    active.update(available=False, availability_pending=False)
             return self._json(
                 {
                     "ok": True,
                     "workspace": active["name"] if active else None,
                     "active_server_id": self.manager.active_server_id,
-                    "servers": self.manager.list_servers(),
+                    "servers": servers,
                     "architecture": architecture,
                     "generative_ui": os.getenv("AGENT_SLACK_GENERATIVE_UI", "1").strip().lower() not in {"0", "false", "off"},
                 }
@@ -312,7 +343,7 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/servers":
             return self._json(
                 {
-                    "servers": self.manager.list_servers(),
+                    "servers": self.manager.list_servers(background=True),
                     "active_server_id": self.manager.active_server_id,
                 }
             )
@@ -327,7 +358,10 @@ class _Handler(BaseHTTPRequestHandler):
             return self._serve_file(logo_path)
         match = re.fullmatch(r"/api/uploads/([0-9a-f]{32})", path)
         if match:
-            upload = self._active_app().get_upload_path(match.group(1))
+            try:
+                upload = self._upload_store().get_upload_path(match.group(1))
+            except (LookupError, ValueError):
+                upload = None
             if upload is None:
                 return self._json({"error": "attachment not found"}, status=404)
             file_path, metadata = upload
@@ -366,7 +400,11 @@ class _Handler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 return self._json({"error": str(exc)}, status=400)
         if path == "/api/host-sessions":
-            return self._json({"sessions": TitleStore(self.manager.data_root).apply(list_host_sessions())})
+            try:
+                sessions = getattr(self.server, "host_session_snapshot", list_host_sessions)()
+            except TimeoutError:
+                return self._json({"error": "Session scan still running"}, status=503)
+            return self._json({"sessions": TitleStore(self.manager.data_root).apply(sessions)})
         match = re.fullmatch(r"/api/host-sessions/([^/]+)/subagents/([^/]+)", path)
         if match:
             session = get_host_subagent(match.group(1), match.group(2))
@@ -634,13 +672,33 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._json(cancel_host_session_resume(match.group(1)))
             except LookupError as exc:
                 return self._json({"error": str(exc)}, status=404)
-        match = re.fullmatch(r"/api/host-sessions/([^/]+)/resume", path)
+        match = re.fullmatch(r"/api/host-sessions/([^/]+)/(resume|steer)", path)
         if match:
             payload = self._read_json_body()
             try:
                 session_id = match.group(1)
                 if is_subagent_session(session_id):
                     return self._json({"error": "Sub-agent sessions are read-only"}, status=400)
+                body = str(payload.get("body") or "")
+                ids = payload.get("attachment_ids", [])
+                if not isinstance(ids, list) or any(not isinstance(i, str) or not i.strip() for i in ids):
+                    raise ValueError("attachment_ids must be a list of upload IDs")
+                if ids:
+                    uploads = UploadStore(self.manager.data_root / "host").resolve_uploads(ids)
+                    paths = "\n".join(f"- {upload['path']}" for upload in uploads)
+                    body = f"{body.strip()}\n\nAttached files:\n{paths}".strip()
+
+                if match.group(2) == "steer":
+                    from .host_sessions import steer_host_session
+                    from .live_codex import Unavailable
+                    if payload.get("model") or payload.get("permission_mode"):
+                        raise ValueError("Model and permission changes require a separate turn")
+                    try:
+                        return self._json(steer_host_session(session_id, body, str(payload.get("request_id") or ""),
+                                                             promote=payload.get("promote") is True))
+                    except Unavailable as exc:
+                        return self._json({"error": str(exc), "code": "steer_unavailable"}, status=409)
+
                 def push_resume_finished(result):
                     from .push import notify_run_finished
                     failed = result.get("status") == "failed"
@@ -659,9 +717,11 @@ class _Handler(BaseHTTPRequestHandler):
                             failed=failed,
                             deep_link=f"#host={result.get('session_id') or session_id}",
                         )
-                return self._json(start_host_session_resume(session_id, str(payload.get("body") or ""),
+                return self._json(start_host_session_resume(session_id, body,
                                                             push_resume_finished, str(payload.get("request_id") or "") or None,
                                                             **({"model": str(payload["model"])} if payload.get("model") else {}),
+                                                            **({"permission_mode": payload["permission_mode"]} if "permission_mode" in payload else {}),
+                                                            **({"defer_until_idle": True} if payload.get("defer_until_idle") is True else {}),
                                                             **({"queue_if_busy": True} if payload.get("queue_if_busy") is True else {})))
             except KeyError as exc:
                 return self._json({"error": str(exc).strip("'"), "code": "host_session_not_found"}, status=404)
@@ -692,10 +752,10 @@ class _Handler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 return self._json({"error": str(exc)}, status=400)
             return self._json(server)
-        if path.startswith("/api/") and self.manager.active_server_id is None:
+        if path.startswith("/api/") and path != "/api/uploads" and self.manager.active_server_id is None:
             return self._json(_no_server_payload(), status=409)
         try:
-            app = self._active_app()
+            app = self._upload_store() if path == "/api/uploads" else self._active_app()
         except KeyError as exc:
             return self._json({"error": str(exc).strip("'")}, status=404)
         except (LookupError, ValueError) as exc:
@@ -861,8 +921,12 @@ class _Handler(BaseHTTPRequestHandler):
                     match.group(1),
                     str(payload.get("body") or ""),
                     attachment_ids=list(payload.get("attachment_ids") or []),
+                    steer_run_id=str(payload.get("steer_run_id") or ""),
+                    steer_if_busy=payload.get("steer_if_busy") is True,
                     idempotency_key=str(payload.get("idempotency_key") or self.headers.get("Idempotency-Key") or ""),
                 )
+            except SteerUnavailable as exc:
+                return self._json({"error": str(exc), "code": "steer_unavailable"}, status=409)
             except (KeyError, ValueError) as exc:
                 return self._json({"error": str(exc).strip("'")}, status=400)
             return self._json(chat, status=201)
@@ -1057,6 +1121,12 @@ class _Handler(BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args) -> None:  # noqa: A003
         return
+
+    def _upload_store(self) -> UploadStore:
+        server_id = self.headers.get("X-Agent-Slack-Server", "").strip()
+        if server_id == "host" or (not server_id and self.manager.active_server_id is None):
+            return UploadStore(self.manager.data_root / "host")
+        return self._active_app()
 
     def _active_app(self):
         requested_server_id = self.headers.get("X-Agent-Slack-Server", "").strip()
@@ -1269,6 +1339,25 @@ class AgentSlackHTTPServer(ThreadingHTTPServer):
     request_queue_size = 128
     allow_reuse_address = True
     daemon_threads = True
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._scan_lock = threading.Lock()
+        self._scan = None
+
+    def host_session_snapshot(self):
+        # Concurrent tabs share an in-flight scan. The next poll reads fresh data.
+        with self._scan_lock:
+            owner = self._scan is None or self._scan.done()
+            if owner:
+                self._scan = Future()
+            scan = self._scan
+        if owner:
+            try:
+                scan.set_result(list_host_sessions())
+            except Exception as exc:
+                scan.set_exception(exc)
+        return scan.result(timeout=10)
 
 
 def run_server(

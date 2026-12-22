@@ -129,6 +129,12 @@ response contains an opaque `attachment_id`; clients must submit that ID rather
 than a filesystem path. The selected server validates the ID and adds the
 server-owned absolute path to the agent transcript.
 
+For native sessions, set `X-Agent-Slack-Server: host` on the upload and
+send `attachment_ids` with the optional message body to
+`POST /api/v1/host-sessions/{session_id}/resume`. These IDs remain valid
+when the active project changes. Session detail includes a `commands` array
+of installed command names for that agent and folder.
+
 The stream emits one JSON object per line, including `run_started`,
 `agent_started`, `delta`, `agent_completed`, `agent_failed`, and `run_completed`
 events. A mobile client should process complete lines as bytes arrive and then
@@ -224,7 +230,10 @@ The password is first configured in the macOS app. iOS signs in with
 the response contains a device-specific bearer token. Store that token in the
 iOS Keychain and send it as `Authorization: Bearer <token>` on API requests.
 The token is revocable from Web UI settings with **Sign out all iOS devices**.
-Browser clients use an HTTP-only session cookie. The macOS desktop app uses its
+Browser clients use an HTTP-only session cookie. Passing `remember: true`
+without a device name at login persists the hashed session identifier for
+90 days across restarts. Logout removes this session. Changing the password
+or revoking devices signs out browsers and native devices. The macOS desktop app uses its
 private local credential and does not require a password prompt.
 
 LAN access should remain limited to trusted networks. Use a VPN or

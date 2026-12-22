@@ -84,6 +84,32 @@ class CliOrchestrator:
                 },
             )
 
+    def steer_run(self, run_id: str, message: dict[str, Any]) -> bool:
+        """False guarantees nothing was sent, so a queue fallback is safe."""
+        if self.backend != "claude":
+            return False
+        uid = str(uuid4())
+        frame = json.dumps({
+            "type": "user", "uuid": uid, "parent_tool_use_id": None, "session_id": "",
+            "message": self._claude_user_message([message], self._format_transcript_item(message)),
+        }) + "\n"
+        with self._run_lock:
+            active = self._active_runs.get(run_id)
+            if not active or active["cancel_requested"]:
+                return False
+            stdin = active["stdin"]
+            if stdin is None or stdin.closed:
+                return False
+            pending = active.setdefault("pending_input", set())
+            pending.add(uid)
+            try:
+                stdin.write(frame)
+                stdin.flush()
+            except (OSError, ValueError) as exc:
+                pending.discard(uid)
+                raise ValueError("Delivery uncertain. Check the chat before retrying.") from exc
+            return True
+
     def cancel_run(self, run_id: str) -> dict[str, Any]:
         with self._run_lock:
             active = self._active_runs.get(run_id)
@@ -403,6 +429,10 @@ class CliOrchestrator:
                 continue
 
             event_type = event.get("type")
+            if event_type == "user" or (event_type == "command_lifecycle" and event.get("state") in ("started", "completed")):
+                with self._run_lock:
+                    if pending := active_run.get("pending_input"):
+                        pending.discard(event.get("command_uuid") if event_type == "command_lifecycle" else event.get("uuid"))
             if event_type == "assistant":
                 message = event.get("message") or {}
                 parent_id = event.get("parent_tool_use_id") or message.get("parent_tool_use_id")
@@ -578,8 +608,12 @@ class CliOrchestrator:
                 result_seen = True
                 final_result = str(event.get("result") or "")
                 result_is_error = bool(event.get("is_error"))
-                if process.stdin and not process.stdin.closed:
-                    process.stdin.close()
+                # Claude may finish the original turn before it starts the follow-up.
+                with self._run_lock:
+                    if active_run.get("pending_input") and not result_is_error:
+                        continue
+                    if process.stdin and not process.stdin.closed:
+                        process.stdin.close()
 
         return_code = process.wait()
 

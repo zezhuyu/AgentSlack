@@ -1,6 +1,7 @@
 {
   "name": "agent-slack-desktop",
   "version": "1.0.0",
+  "license": "MIT",
   "description": "Local multi-server desktop client for agent systems",
   "author": "Agent Slack Contributors",
   "main": "main.js",

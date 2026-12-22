@@ -221,8 +221,6 @@ a:focus-visible,
 /* Host sessions are read/resume views: the project-chat toolbar does not apply. */
 .host-session-open #chatActionsMenu,
 .host-session-open #chatMoreBtn { display: none; }
-.host-session-open #attachBtn,
-.host-session-open #attachInput { display: none; }
 
 .server-btn:disabled {
   cursor: not-allowed;
@@ -2617,3 +2615,67 @@ menu {
 .bash-choice { background: transparent; color: inherit; border: 1px solid currentColor; }
 .bash-choices button:disabled { opacity: .6; cursor: default; }
 .permission-card:has(.bash-choices) .permission-expiry { color: inherit; opacity: .85; }
+
+.flowchart {
+  max-width: 100%;
+  max-height: max(480px, 70vh);
+  overflow: auto;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+
+.flowchart svg { display: block; margin: 8px auto; }
+.flowchart rect, .flowchart polygon { fill: var(--accent-soft); stroke: var(--accent); }
+.flowchart path { fill: none; stroke: var(--muted); stroke-width: 1.7; }
+.flowchart text { fill: var(--main-ink); font: 500 16px system-ui; text-anchor: middle; dominant-baseline: central; }
+.flowchart g text { stroke: var(--panel); stroke-width: 5px; paint-order: stroke; font-size: 14px; }
+.flowchart + details summary { cursor: pointer; color: var(--muted); font-size: .9em; padding-block: 6px; }
+
+.message.pending.failed header { flex-wrap: wrap; align-items: center; }
+.message.pending.failed header button { padding: 4px 9px; min-height: 30px; font-size: 14px; cursor: pointer; }
+.message.pending.failed .message-body header time { display: inline; opacity: 1; margin-left: 0; }
+
+.session-commands {
+  position: absolute;
+  z-index: 20;
+  inset: auto 0 calc(100% + 6px);
+  max-height: min(40dvh, 300px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--panel);
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  box-shadow: 0 6px 24px #0002;
+  padding: 4px;
+}
+.session-commands button {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 12px;
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: 8px;
+  color: var(--main-ink);
+  background: transparent;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.session-commands button span { color: var(--muted); font-size: .92em; }
+.session-commands button:is(:hover, [aria-selected=true]) { background: var(--accent-soft); }
+
+#modeDialog { width: min(92vw, 390px); padding: 20px; color: var(--main-ink); background: var(--panel); }
+#modeDialog h2 { margin: 0; font-size: 1.2em; }
+#modeDialog p { color: var(--muted); line-height: 1.45; }
+#modeOptions { display: grid; gap: 8px; margin-bottom: 16px; }
+#modeOptions button { min-height: 44px; text-align: left; }
+#modeOptions button[aria-pressed=true] { background: var(--accent-soft); outline: 2px solid var(--link); }
+#turnPermission:not([hidden]) { width: auto; max-width: 36%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--link); }
+
+.composer-toolbar #queueBtn { margin-left: auto; min-height: 34px; }
+.composer-toolbar #queueBtn:not([hidden]) + #sendBtn { margin-left: 0; }
+.composer-toolbar:has(#queueBtn:not([hidden])) { flex-wrap: wrap; }
+.composer-toolbar:has(#sendBtn:disabled) #queueBtn { display: none; }

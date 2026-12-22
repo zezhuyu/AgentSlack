@@ -126,6 +126,128 @@
     }).join("")}</section>`;
   }
 
+  // Parse only a bounded flowchart subset. Unknown statements (including
+  // directives, links and styling) leave the whole fence as ordinary code.
+  function flowchart(source) {
+    if (source.length > 12000) return "";
+    const lines = source.split("\n").filter(line => !/^\s*%%/.test(line))
+      .flatMap(line => line.split(";")).map(line => line.trim()).filter(Boolean);
+    const direction = lines.shift()?.match(/^(?:graph|flowchart)\s+(TD|TB|BT|LR|RL)$/i)?.[1].toUpperCase();
+    if (!direction) return "";
+    const nodes = new Map();
+    const edges = [];
+    const nodePattern = /([\w]+(?:-[\w]+)*)(?:\[([^\]]+)\]|\{([^}]+)\}|\(\[([^\]]+)\]\)|\(\(([^)]+)\)\)|\(([^)]+)\))?\s*/y;
+    const edgePattern = /(?:-->(?:\s*\|([^|]+)\|)?|--\s+(.+?)\s+-->)\s*/y;
+    for (const line of lines) {
+      let pos = 0;
+      let from;
+      let label;
+      while (true) {
+        nodePattern.lastIndex = pos;
+        const match = nodePattern.exec(line);
+        if (!match || (nodes.size >= 60 && !nodes.has(match[1])) || edges.length >= 100) return "";
+        const [, id, box, diamond, pill, circle, rounded] = match;
+        const node = nodes.get(id) || { title: id, rank: 0, incoming: 0, next: [] };
+        nodes.set(id, node);
+        const title = box || diamond || pill || circle || rounded;
+        if (title) {
+          node.title = title.trim().replace(/^"(.*)"$/, "$1");
+          node.diamond = Boolean(diamond);
+          node.round = Boolean(pill || circle || rounded);
+        }
+        if (from) {
+          from.next.push(node);
+          node.incoming++;
+          edges.push({ from, to: node, label });
+        }
+        if (nodePattern.lastIndex === line.length) break;
+        edgePattern.lastIndex = nodePattern.lastIndex;
+        const edge = edgePattern.exec(line);
+        if (!edge) return "";
+        label = (edge[1] || edge[2] || "").trim();
+        if (label.length > 12) return "";
+        from = node;
+        pos = edgePattern.lastIndex;
+      }
+    }
+    if (!nodes.size) return "";
+
+    // Place each step after its predecessors. Break cycles in declaration
+    // order and draw the returning arrows outside the main columns.
+    const remaining = new Set(nodes.values());
+    const levels = [];
+    while (remaining.size) {
+      const node = [...remaining].find(n => !n.incoming) || remaining.values().next().value;
+      remaining.delete(node);
+      (levels[node.rank] ||= []).push(node);
+      for (const target of node.next) {
+        if (!remaining.has(target)) continue;
+        target.incoming--;
+        target.rank = Math.max(target.rank, node.rank + 1);
+      }
+    }
+    const horizontal = direction === "LR" || direction === "RL";
+    const reverse = direction === "BT" || direction === "RL";
+    const unit = horizontal ? 100 : 160;
+    const step = horizontal ? 244 : 142;
+    const width = Math.max(...levels.map(level => level.length)) * unit;
+    const length = (levels.length - 1) * step + (horizontal ? 164 : 100);
+    const point = (cross, along) => horizontal ? [along, cross] : [cross, along];
+    const shapes = [];
+    const paths = [];
+    const captions = [];
+    for (const node of nodes.values()) {
+      const level = levels[node.rank];
+      node.cross = width / 2 + (level.indexOf(node) - (level.length - 1) / 2) * unit;
+      node.along = (length - (levels.length - 1) * step) / 2 +
+        (reverse ? levels.length - 1 - node.rank : node.rank) * step;
+      const [x, y] = point(node.cross, node.along);
+      const rows = node.title.replace(/<br\s*\/?>/gi, "\n").split("\n")
+        .flatMap(row => row.match(/.{1,14}(?:\s|$)|.{1,14}/gu) || []);
+      if (!rows.length || rows.length > 3 || (node.diamond && rows.length > 2)) return "";
+      const half = node.diamond ? 44 : Math.max(22, rows.length * 10 + 9);
+      node.end = horizontal ? 72 : half;
+      node.side = horizontal ? half : 72;
+      shapes.push(node.diamond
+        ? `<polygon points="${x},${y-44} ${x+72},${y} ${x},${y+44} ${x-72},${y}"/>`
+        : `<rect x="${x-72}" y="${y-half}" width="144" height="${half*2}" rx="${node.round ? half : 8}"/>`);
+      rows.forEach((row, i) => {
+        const max = node.diamond ? (rows.length === 1 ? 104 : 78) : 126;
+        const fit = row.replace(/[^\x00-\x7f]/g, "xx").length * 10 > max
+          ? ` textLength="${max}" lengthAdjust="spacingAndGlyphs"` : "";
+        shapes.push(`<text x="${x}" y="${y + (i - (rows.length-1)/2)*19}"${fit}>${escapeHtml(row.trim())}</text>`);
+      });
+    }
+    let extent = width;
+    for (const {from, to, label} of edges) {
+      let start, end, a, b, caption, arrow;
+      if (to.rank === from.rank + 1) {
+        const sign = reverse ? -1 : 1;
+        const middle = (from.along + to.along) / 2;
+        start = point(from.cross, from.along + sign * from.end);
+        end = point(to.cross, to.along - sign * to.end);
+        a = point(from.cross, middle);
+        b = point(to.cross, middle);
+        caption = point((from.cross + to.cross) / 2, middle);
+        arrow = [point(-4, -8*sign), point(4, -8*sign)];
+      } else {
+        if (from === to) return "";
+        extent += horizontal ? 32 : Math.max(32, label.length * 10 + 12);
+        start = point(from.cross + from.side, from.along);
+        end = point(to.cross + to.side, to.along);
+        a = point(extent, from.along);
+        b = point(extent, to.along);
+        caption = point(extent, (from.along + to.along) / 2);
+        arrow = [point(8, -4), point(8, 4)];
+      }
+      const route = to.rank === from.rank + 1 ? "C" : "L";
+      paths.push(`<path d="M${start} ${route}${a} ${b} ${end}"/><path class="tip" d="M${end} l${arrow[0]} M${end} l${arrow[1]}"/>`);
+      if (label) captions.push(`<text x="${caption[0]}" y="${caption[1]}">${escapeHtml(label)}</text>`);
+    }
+    const [w, h] = point(extent + (extent > width && !horizontal ? 90 : 12), length);
+    return `<div class="flowchart" tabindex="0"><svg width="${w}" height="${h}" role="img" aria-label="Flowchart"><g>${paths.join("")}</g>${shapes.join("")}<g>${captions.join("")}</g></svg></div>`;
+  }
+
   function render(markdown) {
     const jsonDocument = parseJsonDocument(markdown);
     if (jsonDocument) return renderJsonDocument(jsonDocument);
@@ -158,9 +280,13 @@
           code.push(lines[index]);
           index += 1;
         }
-        if (index < lines.length) index += 1;
+        const closed = index < lines.length;
+        if (closed) index += 1;
         const languageClass = language ? ` class="language-${language}"` : "";
-        html.push(`<pre><code${languageClass}>${escapeHtml(code.join("\n"))}</code></pre>`);
+        const source = code.join("\n");
+        const block = `<pre><code${languageClass}>${escapeHtml(source)}</code></pre>`;
+        const chart = closed && /^mermaid$/i.test(language) && flowchart(source);
+        html.push(chart ? `${chart}<details><summary>Diagram source</summary>${block}</details>` : block);
         continue;
       }
 

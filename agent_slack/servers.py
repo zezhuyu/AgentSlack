@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import shutil
+import sys
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -27,6 +29,10 @@ class AgentServerManager:
         self.static_root = static_root.resolve() if static_root else self.app_root / "static"
         self.registry_file = self.data_root / "servers.json"
         self._lock = threading.RLock()
+        # Registry writes may hold _lock during disk I/O. Sidebar probes never use it.
+        self._probe_lock = threading.Lock()
+        self._probe_cache: dict[str, tuple[float, bool, str]] = {}
+        self._probing: dict[str, float] = {}
         self._apps: dict[str, AgentSlackApp] = {}
         self.data_root.mkdir(parents=True, exist_ok=True)
         self._registry = self._load_registry()
@@ -38,18 +44,55 @@ class AgentServerManager:
         value = self._registry.get("active_server_id")
         return str(value) if value else None
 
-    def list_servers(self) -> list[dict[str, Any]]:
+    def _probe_project(self, item: dict[str, Any]) -> None:
+        root = item["project_root"]
+        started = time.monotonic()
+        available, key = False, ""
+        try:
+            available = Path(root).is_dir()
+            key = self._workspace_key(item) if available else ""
+        except (OSError, ValueError):
+            available, key = False, ""
+        finally:
+            with self._probe_lock:
+                self._probing.pop(root, None)
+                self._probe_cache[root] = (time.monotonic(), available, key)
+        elapsed = time.monotonic() - started
+        if elapsed >= 1 or not available:
+            print(f"{utc_now()} [drive] server={item['server_id']} elapsed={elapsed:.2f}s available={available}",
+                  file=sys.stderr, flush=True)
+
+    def _cached_project(self, item: dict[str, Any]) -> dict[str, Any]:
+        root = item["project_root"]
+        now = time.monotonic()
+        with self._probe_lock:
+            checked, available, key = self._probe_cache.get(root, (0, True, ""))
+            pending = not checked or now - checked >= 15
+            if pending and root not in self._probing and len(self._probing) < 4:
+                self._probing[root] = now
+                threading.Thread(target=self._probe_project, args=(item.copy(),),
+                                 daemon=True, name="project-drive-probe").start()
+            elif root in self._probing and now - self._probing[root] >= 5:
+                print(f"{utc_now()} [drive] server={item['server_id']} check still pending",
+                      file=sys.stderr, flush=True)
+                self._probing[root] = now
+        return {"available": available, "availability_pending": pending,
+                "workspace_key": str(item.get("workspace_key") or "").strip() or key}
+
+    def list_servers(self, *, background: bool = False) -> list[dict[str, Any]]:
         active_id = self.active_server_id
         return [
             {
                 "server_id": item["server_id"],
-                "workspace_key": self._workspace_key(item),
+                **(self._cached_project(item) if background else {
+                    "workspace_key": self._workspace_key(item),
+                    "available": Path(item["project_root"]).is_dir(),
+                }),
                 "name": item["name"],
                 "project_root": item["project_root"],
                 "project_name": Path(item["project_root"]).name or item["name"],
                 "runner": item.get("runner") or "claude",
                 "model": item.get("model") or "",
-                "available": Path(item["project_root"]).is_dir(),
                 "active": item["server_id"] == active_id,
                 "logo_url": (
                     f"/api/servers/{item['server_id']}/logo" if item.get("logo_file") else None

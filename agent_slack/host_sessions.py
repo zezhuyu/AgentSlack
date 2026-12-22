@@ -422,6 +422,59 @@ def _roots() -> tuple[Path, Path]:
     return claude_home / "projects", codex_home / "sessions"
 
 
+def _compact_codex(executable, cwd, session_id):
+    from .session_commands import compact_thread
+
+    token = getattr(_RESUME_CONTEXT, "token", None)
+    with _RESUME_LOCK:
+        if token and ((session_id, token) in _RESUME_CANCELLED or _RESUME_ACTIVE_TOKEN.get(session_id) != token):
+            raise ValueError("Cancelled")
+        proc = subprocess.Popen([executable, "app-server"], cwd=cwd, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+        _RESUME_PROCS[session_id] = proc
+    timer = threading.Timer(_resume_timeout(), _kill_group, args=(proc,))
+    timer.start()
+    try:
+        return compact_thread(proc, session_id)
+    finally:
+        timer.cancel()
+        with _RESUME_LOCK:
+            if _RESUME_PROCS.get(session_id) is proc:
+                del _RESUME_PROCS[session_id]
+        if proc.poll() is None:
+            _kill_group(proc)
+        proc.stdin.close()
+        proc.stdout.close()
+
+
+def _session_commands(backend: str, cwd: str | None) -> list[str]:
+    """Expose only command names from the selected provider's skill directories."""
+    claude, codex = _roots()
+    config = claude.parent if backend == "claude" else codex.parent
+    skills = [config / "skills"]
+    commands = []
+    if backend == "claude":
+        commands.append(config / "commands")
+        if cwd:
+            skills.append(Path(cwd) / ".claude/skills")
+            commands.append(Path(cwd) / ".claude/commands")
+    else:
+        skills.append(Path.home() / ".agents/skills")
+        if cwd:
+            skills.extend([Path(cwd) / ".agents/skills", Path(cwd) / ".codex/skills"])
+    names = set()
+    for root in skills + commands:
+        try:
+            for entry in root.iterdir():
+                if root in skills and (entry / "SKILL.md").is_file():
+                    names.add(entry.name)
+                elif root in commands and entry.suffix == ".md" and entry.is_file():
+                    names.add(entry.stem)
+        except OSError:
+            continue
+    return sorted(name for name in names if re.fullmatch(r"[\w][\w.:-]{0,127}", name))
+
+
 def _text(value: Any) -> str:
     if isinstance(value, str):
         return value.strip()
@@ -1309,6 +1362,29 @@ def _is_stopped(summary: dict[str, Any]) -> bool:
     return stopped_at is not None and float(summary.get("updated_epoch") or 0) <= stopped_at + 1
 
 
+_CODEX_STATUS_LOCK = threading.Lock()
+_codex_snapshot = {}
+_codex_checked = 0.0
+
+
+def _refresh_codex_snapshot():
+    global _codex_checked, _codex_snapshot
+    from . import live_codex
+    try:
+        _codex_snapshot = live_codex.loaded_statuses()
+    except (OSError, ValueError, KeyError, TypeError, live_codex.ConnectionClosed):
+        _codex_snapshot = {}
+    finally:
+        _codex_checked = time.monotonic()
+        _CODEX_STATUS_LOCK.release()
+
+
+def _apply_codex_status(result, status):
+    if status and status.get("type") == "active":
+        result["status"] = "Running"
+        result["waiting_on_approval"] = "waitingOnApproval" in status.get("activeFlags", [])
+
+
 def _public_summary(summary: dict[str, Any]) -> dict[str, Any]:
     """Project cached metadata into a fresh public summary with live status."""
     result = {key: value for key, value in summary.items() if key not in {"running_hint", "updated_epoch", "status", "resuming", "sdk_prompt"}}
@@ -1325,6 +1401,8 @@ def _public_summary(summary: dict[str, Any]) -> dict[str, Any]:
         result["queued_count"] = 0  # a stale queue belongs to a session that is no longer working
     if time.time() - float(summary.get("updated_epoch") or 0) > _AWAITING_MAX_AGE:
         result["awaiting"] = None
+    if result.get("agent_type") == "codex" and time.monotonic() - _codex_checked < 15:
+        _apply_codex_status(result, _codex_snapshot.get(summary["session_id"]))
     result["resuming"] = resuming
     return result
 
@@ -1507,6 +1585,8 @@ def _preferred_session_path(candidates: list[tuple[Path, str, dict[str, Any] | N
 
 
 def list_host_sessions() -> list[dict[str, Any]]:
+    if time.monotonic() - _codex_checked > 4 and _codex_server_args() and _CODEX_STATUS_LOCK.acquire(False):
+        threading.Thread(target=_refresh_codex_snapshot, daemon=True, name="codex-status").start()
     child_files = _child_files()
     child_paths = {str(path) for path, _, _ in child_files}
     indexed: dict[str, list[dict[str, Any]]] = {}
@@ -1568,9 +1648,13 @@ def get_host_session(session_id: str) -> dict[str, Any] | None:
         for message in messages:
             message["body"] = message["body"][-50_000:]
         progress = _progress(path, backend, rows)
+        from .session_commands import context_usage
         public_children = [{key: value for key, value in child.items() if key not in {"path", "parent_id"}}
                            for child in children.get(session_id, [])[:50]]
         public = _public_summary(summary)
+        if backend == "codex" and _codex_server_args() and public["status"] != "Running":
+            from . import live_codex
+            _apply_codex_status(public, live_codex.thread_status(session_id))
         size_info = resume_size_info(path)
         hints = []
         if size_info["large"]:
@@ -1583,6 +1667,8 @@ def get_host_session(session_id: str) -> dict[str, Any] | None:
             hints.append("This session ended mid-task; the agent may continue that work before answering.")
         queued = _claude_queue(path, rows) if backend == "claude" and public["status"] == "Running" else []
         return {**public, **size_info, "resuming": _is_resuming(session_id), "resume_hint": " ".join(hints), "last_turn_incomplete": incomplete,
+                "commands": _session_commands(backend, summary.get("project_root")),
+                "context_usage": context_usage(rows, backend), "permission_modes": sorted(_PERMISSION_MODES[backend]),
                 "messages": messages, "progress": progress, "queued": queued,
                 "subagents": public_children}
     return None
@@ -1737,6 +1823,109 @@ def _kill_group(proc: "subprocess.Popen[bytes]") -> None:
 RESUME_RESULT_GRACE = 3.0  # seconds to let the CLI flush its transcript after it reports the final answer
 
 
+_LIVE_INPUTS = {}
+_STEERING = set()
+
+
+def _run_live_claude(command, cwd, env, sid, token):
+    from . import live_claude
+
+    def register(proc, send):
+        with _RESUME_LOCK:
+            cancelled = _RESUME_ACTIVE_TOKEN.get(sid) != token or (sid, token) in _RESUME_CANCELLED
+            if not cancelled:
+                _RESUME_PROCS[sid] = proc
+                if send is None:
+                    _LIVE_INPUTS.pop(sid, None)
+                else:
+                    _LIVE_INPUTS[sid] = (token, send)
+        if cancelled and proc.poll() is None:
+            _kill_group(proc)
+
+    try:
+        return live_claude.run(command, cwd, env, sid, register)
+    finally:
+        with _RESUME_LOCK:
+            if _RESUME_ACTIVE_TOKEN.get(sid) == token:
+                _LIVE_INPUTS.pop(sid, None)
+                proc = _RESUME_PROCS.pop(sid, None)
+                if proc:
+                    _RESUME_OUTPUT.discard((sid, proc.pid))
+
+
+def steer_host_session(session_id, body, request_id, *, promote=False):
+    """Claim one follow-up without holding the session lock across provider I/O."""
+    from .live_codex import steer, Unavailable
+    if not request_id or not body.strip():
+        raise ValueError("A message and request ID are required")
+    with _RESUME_LOCK:
+        sid = _STARTING_THREADS.get(session_id, session_id)
+        key = (sid, request_id)
+        current = _RESUMES.get(sid, {})
+        if key in _RESUME_RECEIPTS:
+            return dict(_RESUME_RECEIPTS[key])
+        if current.get("request_id") == request_id:
+            return {"status": current["status"], "session_id": sid, "request_id": request_id}
+        if key in _STEERING:
+            raise ValueError("Delivery already in progress")
+        waiting = _RESUME_QUEUES.get(sid, [])
+        queued = next((q for q in waiting if q["request_id"] == request_id), None)
+        if queued:
+            if not promote:
+                return {"status": "queued", "session_id": sid, "request_id": request_id}
+            if queued.get("model") or queued.get("permission_mode"):
+                raise ValueError("Changing the model or permissions requires a separate turn")
+            body = queued["body"]
+            position = waiting.index(queued)
+            waiting.pop(position)
+        elif promote:
+            raise ValueError("This message is no longer queued")
+        _STEERING.add(key)
+        token, send = _LIVE_INPUTS.get(sid, (None, None))
+        backend = current.get("backend") if current.get("status") == "running" else None
+        target = current.get("session_id", session_id) if current.get("status") == "running" else session_id
+        if token != _RESUME_ACTIVE_TOKEN.get(sid) or current.get("status") != "running":
+            send = None
+    receipt = {"status": "failed", "session_id": target, "request_id": request_id,
+               "error": "Delivery uncertain. Check the transcript before retrying."}
+    try:
+        if send:
+            try:
+                send(body)
+            except ValueError as exc:
+                raise Unavailable(str(exc)) from exc
+        else:
+            if not backend:
+                found = _find_session_path(target)
+                if not found:
+                    raise Unavailable("No active session found")
+                backend = found[1]
+            if backend == "codex":
+                steer(target, body, request_id)
+            elif not claude_channel.send(target, body):
+                raise Unavailable("Claude has no live input channel")
+        receipt.update(status="completed", finished_at=time.time())
+        receipt.pop("error")
+        return receipt
+    except Unavailable:
+        with _RESUME_LOCK:
+            if queued and _RESUME_QUEUES.get(sid) is waiting and current.get("token") == _RESUME_ACTIVE_TOKEN.get(sid) and current.get("status") == "running":
+                waiting.insert(position, queued)
+                receipt = None
+                return {"status": "queued", "session_id": sid, "request_id": request_id}
+            receipt = None
+        raise
+    except (OSError, ValueError) as exc:
+        raise ValueError(receipt["error"]) from exc
+    finally:
+        with _RESUME_LOCK:
+            _STEERING.discard(key)
+            if receipt:
+                _remember_turn(sid, receipt)
+                if sid != target:
+                    _remember_turn(target, receipt)
+
+
 def _run_resume_cli(command: list[str], cwd: str, env: dict[str, str] | None, session_id: str) -> "subprocess.CompletedProcess[str]":
     """Run the CLI so it can be cancelled and never waits for input (the CLIs pause 3 s on an open stdin)."""
     timeout = _resume_timeout()
@@ -1746,6 +1935,8 @@ def _run_resume_cli(command: list[str], cwd: str, env: dict[str, str] | None, se
     with _RESUME_LOCK:
         if token and ((session_id, token) in _RESUME_CANCELLED or _RESUME_ACTIVE_TOKEN.get(session_id) != token):
             raise ValueError("Cancelled")
+    if token and finish_on_result and "--print" in command and "--output-format" in command:
+        return _run_live_claude(command, cwd, env, session_id, token)
     try:
         proc = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
@@ -1911,11 +2102,17 @@ def resume_size_info(path: Path) -> dict[str, Any]:
     return {"size_mb": round(size_mb, 1), "large": size_mb > LARGE_SESSION_MB}
 
 
-def resume_host_session(session_id: str, body: str, model: str = "") -> dict[str, Any]:
+_PERMISSION_MODES = {
+    "claude": ("default", "plan", "acceptEdits"),
+    "codex": ("read-only", "workspace-write"),
+}
+
+
+def resume_host_session(session_id: str, body: str, model: str = "", permission_mode: str = "") -> dict[str, Any]:
     """Resume a native session and attach bounded diagnostics to any failure."""
     _RESUME_CONTEXT.diagnostics = {}
     try:
-        return _resume_host_session(session_id, body, model)
+        return _resume_host_session(session_id, body, model, permission_mode)
     except Exception as exc:
         details = getattr(_RESUME_CONTEXT, "diagnostics", {}) or {}
         detail = (
@@ -1940,7 +2137,7 @@ def resume_host_session(session_id: str, body: str, model: str = "") -> dict[str
         raise
 
 
-def _resume_host_session(session_id: str, body: str, model: str = "") -> dict[str, Any]:
+def _resume_host_session(session_id: str, body: str, model: str = "", permission_mode: str = "") -> dict[str, Any]:
     if not body.strip():
         raise ValueError("A message is required")
     requested_session_id = session_id
@@ -1975,13 +2172,17 @@ def _resume_host_session(session_id: str, body: str, model: str = "") -> dict[st
     if model:
         from .runners import validate_choice
         validate_choice(backend, model)
-    if backend == "claude" and not model:
+    if permission_mode and permission_mode not in _PERMISSION_MODES.get(backend, ()):
+        raise ValueError(f"Unsupported permission mode for {backend}")
+    if backend == "claude" and not model and not permission_mode:
         live = _live_claude_turn(path, session_id, body)
         if live is not None:
             return live
     executable = shutil.which(backend)
     if not executable:
         raise ValueError(f"{backend.title()} CLI is not installed or available on PATH")
+    if backend == "codex" and body.strip() == "/compact":
+        return _compact_codex(executable, summary["project_root"], session_id)
     run_cwd = summary["project_root"]
     run_env = None
     if backend == "claude":
@@ -2006,11 +2207,44 @@ def _resume_host_session(session_id: str, body: str, model: str = "") -> dict[st
             command[1:1] = ["--model", model]
         else:
             command[3:3] = ["--model", model]
+    if permission_mode:
+        if backend == "claude":
+            command[1:1] = ["--permission-mode", permission_mode]
+        else:
+            command[2:2] = ["--sandbox", permission_mode]
     _RESUME_CONTEXT.diagnostics.update(
         cwd=run_cwd, argv=["[REDACTED]" if arg == body else arg for arg in command]
     )
     start_offset = path.stat().st_size if backend == "claude" and path.is_file() else 0
     result = _run_resume_cli(command, run_cwd, run_env, session_id)
+    # A terminal can own a turn long after the transcript freshness window.
+    # Only the CLI's explicit pre-start rejection permits another delivery attempt.
+    if (backend == "codex" and "--remote" in command and result.returncode == 1
+            and "Error: remote thread already has an active turn" in (result.stderr or "").splitlines()
+            and not any(event.get("type") == "turn.started" for event in _jsonl_objects(result.stdout or ""))):
+        from . import live_codex
+        token = getattr(_RESUME_CONTEXT, "token", None)
+        def check_cancelled():
+            with _RESUME_LOCK:
+                if token and ((session_id, token) in _RESUME_CANCELLED or _RESUME_ACTIVE_TOKEN.get(session_id) != token):
+                    raise ValueError("Cancelled")
+        check_cancelled()
+        if not (model or permission_mode or body.lstrip().startswith("/") or getattr(_RESUME_CONTEXT, "defer_until_idle", False)):
+            live_codex.steer(session_id, body, getattr(_RESUME_CONTEXT, "request_id", ""))
+            return {"session_id": session_id, "reply": "", "steered": True}
+        deadline = time.monotonic() + _resume_timeout()
+        while time.monotonic() < deadline:
+            check_cancelled()
+            status = live_codex.thread_status(session_id)
+            if not status:
+                raise ValueError("Could not confirm that Codex is idle. Message not sent.")
+            if status.get("type") == "idle":
+                check_cancelled()
+                result = _run_resume_cli(command, run_cwd, run_env, session_id)
+                break
+            time.sleep(2)
+        else:
+            raise ValueError("Codex is still busy. Check for a pending approval before retrying.")
     if backend == "claude" and _release_idle_claude(executable, session_id, result):
         result = _run_resume_cli(command, run_cwd, run_env, session_id)
     _RESUME_CONTEXT.diagnostics.update(exit_code=result.returncode, stderr_tail=(result.stderr or "")[-300:])
@@ -2228,13 +2462,15 @@ def _launch_native_session(sid, directory, provider, body, model):
 
 
 def start_host_session_resume(session_id: str, body: str, on_finished=None, request_id: str | None = None,
-                              source: str | None = None, *, queue_if_busy: bool = False,
-                              model: str = "", new_session: tuple[str, str] | None = None) -> dict[str, str]:
+                              source: str | None = None, *, queue_if_busy: bool = False, defer_until_idle: bool = False,
+                              model: str = "", permission_mode: str = "", new_session: tuple[str, str] | None = None) -> dict[str, str]:
     """Start a native CLI resume without holding the HTTP request open."""
     if not body.strip():
         raise ValueError("A message is required")
     if model and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}", model):
         raise ValueError("Invalid model identifier")
+    if permission_mode != "" and (new_session or not any(permission_mode in modes for modes in _PERMISSION_MODES.values())):
+        raise ValueError("Invalid permission mode")
     # Resolve and inspect the transcript in the worker. Doing that in this HTTP
     # handler made the Send action wait on filesystem scans before the CLI even
     # started, especially when the provider has many saved sessions.
@@ -2245,6 +2481,8 @@ def start_host_session_resume(session_id: str, body: str, on_finished=None, requ
     with _RESUME_LOCK:
         session_id = _STARTING_THREADS.get(session_id, session_id)
         current = _RESUMES.get(session_id)
+        if (session_id, request_id) in _STEERING:
+            raise ValueError("Delivery already in progress")
         if current and request_id and current.get("request_id") == request_id:
             return {"status": current["status"], "session_id": session_id, "request_id": request_id}
         if request_id:
@@ -2258,7 +2496,8 @@ def start_host_session_resume(session_id: str, body: str, on_finished=None, requ
             if not any(item["request_id"] == request_id for item in waiting):
                 if len(waiting) >= 50:
                     raise ValueError("This session already has 50 queued messages")
-                waiting.append(dict(body=body, request_id=request_id, on_finished=on_finished, source=source, model=model))
+                waiting.append(dict(body=body, defer_until_idle=True, request_id=request_id, on_finished=on_finished, source=source, model=model,
+                                    permission_mode=permission_mode))
             return {"status": "queued", "session_id": session_id, "request_id": request_id}
         if current and current.get("request_id"):
             _remember_turn(session_id, current)
@@ -2266,12 +2505,15 @@ def start_host_session_resume(session_id: str, body: str, on_finished=None, requ
         _RESUMES[session_id] = {"status": "running", "started_at": started, "token": token,
                                 "_path": str(path or ""), "request_id": str(request_id or uuid.uuid4().hex),
                                 "source": str(source or "local")[:32], "model": model, "launching": bool(new_session),
+                                **({"backend": new_session[1]} if new_session else {}),
                                 "events": [], "next": 0, "partial_text": "", "session_id": session_id, **info}
     def run() -> None:
         nonlocal path, backend
         job_info = dict(info)
         try:
             _RESUME_CONTEXT.token = token
+            _RESUME_CONTEXT.defer_until_idle = defer_until_idle or queue_if_busy
+            _RESUME_CONTEXT.request_id = request_id or ""
             found = None if new_session else _find_session_path(session_id)
             if new_session:
                 backend = new_session[1]
@@ -2287,6 +2529,8 @@ def start_host_session_resume(session_id: str, body: str, on_finished=None, requ
                   file=sys.stderr, flush=True)
             if new_session:
                 result = _launch_native_session(session_id, *new_session, body, model)
+            elif permission_mode:
+                result = resume_host_session(session_id, body, model=model, permission_mode=permission_mode)
             elif model:
                 result = resume_host_session(session_id, body, model=model)
             else:
@@ -2302,6 +2546,8 @@ def start_host_session_resume(session_id: str, body: str, on_finished=None, requ
         finally:
             if getattr(_RESUME_CONTEXT, "token", None) == token:
                 del _RESUME_CONTEXT.token
+                del _RESUME_CONTEXT.defer_until_idle
+                del _RESUME_CONTEXT.request_id
             if hasattr(_RESUME_CONTEXT, "resolved"):
                 del _RESUME_CONTEXT.resolved
         state.update(started_at=started, finished_at=time.time(), token=token, **job_info)
@@ -2341,7 +2587,7 @@ def start_host_session_resume(session_id: str, body: str, on_finished=None, requ
         outcome = state.get("error") or (str(state.get("reply") or "ok")[:160] if state["status"] == "completed" else state["status"])
         print(f"[resume] end {session_id[:8]} backend={backend} size={job_info['size_mb']}MB {state['status']} "
               f"in {time.time() - started:.1f}s: {outcome}", file=sys.stderr, flush=True)
-        if on_finished and state["status"] != "cancelled":
+        if on_finished and state["status"] != "cancelled" and not state.get("steered"):
             try:
                 on_finished(state)
             except Exception:

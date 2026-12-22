@@ -57,7 +57,24 @@ try {
   if (Array.isArray(saved)) {
     for (const [sessionId, prompts] of saved) {
       if (typeof sessionId === "string" && Array.isArray(prompts)) {
-        state.hostPendingPrompts.set(sessionId, prompts.filter((item) => item && typeof item.body === "string"));
+        const items = prompts.filter((item) => item && typeof item.body === "string");
+        for (const item of items) {
+          if (item.posting) {
+            delete item.posting;
+            if (item.steering) {
+              delete item.steering;
+              item.failed = true;
+              item.error = "Check the transcript before retrying. Delivery was interrupted.";
+            }
+            item.accepted = true; // Follow by ID only until the server confirms delivery.
+          }
+          if (item.completed) {
+            delete item.failed;
+            delete item.error;
+            item.queued = false;
+          }
+        }
+        state.hostPendingPrompts.set(sessionId, items);
       }
     }
   }
@@ -120,6 +137,7 @@ async function api(path, options = {}) {
 }
 
 function showAuthDialog() {
+  forgetSidebar();
   if (desktopClient) return;
   $("authError").hidden = true;
   if (!$("authDialog").open) $("authDialog").showModal();
@@ -127,7 +145,8 @@ function showAuthDialog() {
 
 async function initializeAuth() {
   $("signOutBtn").hidden = desktopClient;
-  const status = await api("/api/v1/auth/status");
+  const status = await sharedRead("/api/v1/auth/status");
+  if (status.authenticated) restoreSidebar();
   if (desktopClient) {
     authSetupToken = status.setup_token || null;
     $("currentPassword").closest("label").hidden = Boolean(authSetupToken);
@@ -154,7 +173,7 @@ $("authForm").addEventListener("submit", async (event) => {
     if (!response.ok) throw new Error((await response.json()).error || "Sign in failed");
     $("authDialog").close();
     $("authPassword").value = "";
-    await loadServers().then(loadActiveServer);
+    await initializeWorkspace();
   } catch (error) {
     $("authError").textContent = error.message;
     $("authError").hidden = false;
@@ -165,6 +184,7 @@ $("signOutBtn").addEventListener("click", async () => {
   try {
     const response = await fetch("/api/v1/auth/logout", { method: "POST" });
     if (!response.ok) throw new Error(`Sign out failed (HTTP ${response.status})`);
+    forgetSidebar();
     window.location.reload();
   } catch (error) {
     alert(error.message);
@@ -203,18 +223,95 @@ async function streamApi(path, payload, onEvent, extraHeaders = {}) {
 }
 
 async function loadHealth() {
-  const payload = await api("/api/health");
+  const serverId = state.activeServerId;
+  const payload = await sharedRead("/api/health");
+  if (serverId !== state.activeServerId || state.hostSessionsView) return;
   $("workspaceLabel").textContent = payload.workspace || "Agent Slack";
   state.generativeUiEnabled = payload.generative_ui !== false;
   state.orchestratorIds = payload.architecture?.orchestrator_ids || [];
 }
 
-async function loadServers() {
-  const payload = await api("/api/servers");
-  state.servers = payload.servers || [];
-  state.activeServerId = payload.active_server_id || null;
-  renderServers();
-  return state.activeServerId;
+const pendingReads = new Map();
+function sharedRead(path) {
+  const key = JSON.stringify([state.activeServerId, path]);
+  if (!pendingReads.has(key)) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    pendingReads.set(key, api(path, { signal: controller.signal }).finally(() => {
+      clearTimeout(timer);
+      pendingReads.delete(key);
+    }));
+  }
+  return pendingReads.get(key);
+}
+
+const sidebarKey = "agent-slack.sidebar.v1:" + window.location.pathname;
+let sidebarTimer, startupTimer, startupNotice;
+let sidebarVersion = 0, startupVersion = 0;
+let sidebarDelay = 1000, startupDelay = 1000;
+let sidebarReady = false;
+let sidebarRefreshing = false;
+
+function forgetSidebar() {
+  sidebarReady = false;
+  sidebarVersion++;
+  sidebarRefreshing = false;
+  clearTimeout(sidebarTimer);
+  clearTimeout(startupTimer);
+  try { localStorage.removeItem(sidebarKey); } catch {}
+}
+
+function restoreSidebar() {
+  if (state.servers.length) return;
+  try {
+    const rows = JSON.parse(localStorage.getItem(sidebarKey));
+    if (!Array.isArray(rows) || !rows.every(row => typeof row.name === "string"
+      && typeof row.server_id === "string" && /^[a-zA-Z0-9_-]+$/.test(row.server_id))) return;
+    state.servers = rows.map(({server_id, name}) => ({server_id, name, available: true}));
+    renderServers();
+  } catch { /* Storage can be disabled or corrupt. */ }
+}
+
+function scheduleSidebar(delay) {
+  clearTimeout(sidebarTimer);
+  if (sidebarReady && !sidebarRefreshing && !document.hidden) {
+    sidebarTimer = setTimeout(() => {
+      if (!document.hidden) void loadServers(true);
+    }, delay);
+  }
+}
+
+async function loadServers(background = false) {
+  sidebarRefreshing = true;
+  const version = ++sidebarVersion;
+  clearTimeout(sidebarTimer);
+  try {
+    const payload = await sharedRead("/api/servers");
+    if (version !== sidebarVersion) return;
+    sidebarRefreshing = false;
+    if (!Array.isArray(payload.servers)) throw new Error("Invalid project list");
+    const changed = JSON.stringify(state.servers) !== JSON.stringify(payload.servers);
+    state.servers = payload.servers;
+    if (!background) state.activeServerId = payload.active_server_id || null;
+    if (changed || !background) {
+      renderServers();
+      try {
+        localStorage.setItem(sidebarKey, JSON.stringify(state.servers.map(({server_id, name}) => ({server_id, name}))));
+      } catch { /* A failed cache write must never hide the live list. */ }
+    }
+    sidebarReady = true;
+    const pending = state.servers.some(server => server.availability_pending);
+    scheduleSidebar(pending ? sidebarDelay : 15000);
+    sidebarDelay = pending ? Math.min(15000, sidebarDelay * 2) : 1000;
+    return state.activeServerId;
+  } catch (error) {
+    if (version === sidebarVersion) sidebarRefreshing = false;
+    if (version === sidebarVersion && error.status !== 401 && error.status !== 403) {
+      scheduleSidebar(sidebarDelay);
+      sidebarDelay = Math.min(15000, sidebarDelay * 2);
+    }
+    if (!background) throw error;
+  }
 }
 
 function renderServers() {
@@ -247,17 +344,35 @@ function renderServers() {
 
 async function switchServer(serverId) {
   if (serverId === state.activeServerId && !state.hostSessionsView) return;
+  ++state.hostSessionOpenRequest;
+  switchDraft(null);
   state.hostSessionsView = false;
   state.hostSessionId = null; setHostMode(false);
   clearPendingAttachments();
-  await api(`/api/servers/${serverId}/activate`, { method: "POST", body: "{}" });
+  const version = ++startupVersion;
+  clearTimeout(startupTimer);
+  startupNotice?.remove();
+  try {
+    await api(`/api/servers/${serverId}/activate`, { method: "POST", body: "{}" });
+  } catch (error) {
+    if (version === startupVersion) {
+      alert(error.message);
+      if (!sidebarReady) void initializeWorkspace();
+    }
+    return;
+  }
+  if (version !== startupVersion) return;
+  sidebarVersion++;
+  sidebarRefreshing = false;
+  sidebarReady = true;
+  scheduleSidebar(1000);
   state.activeServerId = serverId;
   state.currentChatId = null;
   state.currentChatUpdatedAt = null;
   state.agents = [];
   state.chats = [];
   state.chatListSignature = "";
-  await loadServers();
+  renderServers();
   await loadActiveServer();
 }
 
@@ -268,9 +383,12 @@ async function loadActiveServer() {
     renderEmptyServerState();
     return;
   }
+  const serverId = state.activeServerId;
   setWorkspaceAvailable(true);
   await loadHealth();
+  if (serverId !== state.activeServerId || state.hostSessionsView) return;
   await loadAgents();
+  if (serverId !== state.activeServerId || state.hostSessionsView) return;
   await loadChats();
   await loadAllSessions();
   refreshPushSettings();
@@ -309,6 +427,7 @@ $("pushTestBtn").onclick = async () => {
 
 async function openHostSessionsServer() {
   state.hostSessionOpenRequest += 1;
+  switchDraft(null);
   state.hostSessionsView = true;
   state.hostSessionId = null; setHostMode(false);
   state.hostSessionStatus = null;
@@ -330,6 +449,7 @@ async function openHostSessionsServer() {
   $("sendBtn").textContent = "Send";
   $("messageInput").placeholder = "Select a host session to continue";
   await loadAllSessions();
+  if (!state.hostSessionsView || state.hostSessionId) return;
   renderUnonboardedHostSessions();
   setChatTitle("Select a host session", false);
   $("chatMembers").textContent = "Sessions from folders not onboarded in Agent Slack";
@@ -344,15 +464,15 @@ function renderUnonboardedHostSessions() {
   const sessions = state.hostSessions
     .filter((session) => !mostSpecificServer(session.project_root))
     .sort(compareHostSessions);
-  $("chatList").innerHTML = "";
   $("chatCount").textContent = String(sessions.length);
-  sessions.forEach((session) => $("chatList").appendChild(renderHostSessionRow(session)));
+  updateSessionRows($("chatList"), sessions);
   renderProjectHostSessions();
 }
 
 function renderHostSessionRow(session) {
   const button = document.createElement("button");
   button.type = "button";
+  button.dataset.hostId = session.session_id;
   button.className = `chat-row ${session.session_id === state.hostSessionId ? "active" : ""}`;
   button.classList.toggle("unavailable", !session.available);
   const isResuming = session.resuming || state.hostResumes.has(session.session_id);
@@ -363,7 +483,7 @@ function renderHostSessionRow(session) {
   const small = document.createElement("small");
   const status = document.createElement("span"); status.className = `host-session-status ${session.awaiting ? "is-awaiting" : isRunning ? "is-running" : ""}`;
   if (isRunning) { const dot = document.createElement("i"); dot.className = "host-session-dot"; dot.setAttribute("aria-hidden", "true"); status.appendChild(dot); }
-  status.append(document.createTextNode(statusLabel));
+  status.append(document.createTextNode(session.waiting_on_approval ? "Needs approval" : statusLabel));
   small.append(status, document.createTextNode(` · ${session.last_message_preview || session.session_id}`));
   if (session.queued_count) {
     const queuedChip = document.createElement("span"); queuedChip.className = "queued-chip";
@@ -424,12 +544,28 @@ function renderProjectHostSessions() {
   const sessions = state.hostSessions.filter((session) => mostSpecificServer(session.project_root)?.server_id === server.server_id && folderIsOnboarded(session.project_root, [root])).sort(compareHostSessions);
   $("projectHostSessionCount").textContent = String(sessions.length);
   const list = $("projectHostSessionsList");
-  list.replaceChildren(...sessions.map(renderHostSessionRow));
+  updateSessionRows(list, sessions);
+}
+
+// Keep click targets mounted across status polls, including pointerdown → click.
+function updateSessionRows(list, sessions) {
+  const previous = new Map(Array.from(list.children, row => [row.dataset.hostId, row]));
+  sessions.forEach((session, index) => {
+    const next = renderHostSessionRow(session);
+    const row = previous.get(session.session_id) || next;
+    if (!row.isEqualNode(next)) {
+      row.className = next.className;
+      row.title = next.title;
+      row.replaceChildren(...next.childNodes);
+    }
+    if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
+  });
+  while (list.children.length > sessions.length) list.lastElementChild.remove();
 }
 
 async function loadAllSessions() {
   try {
-    const payload = await api("/api/host-sessions");
+    const payload = await sharedRead("/api/host-sessions");
     state.hostSessions = payload.sessions || [];
     for (const id of state.hostPendingPrompts.keys()) followQueuedHostTurn(id);
     if (state.hostSessionsView) renderUnonboardedHostSessions();
@@ -498,7 +634,9 @@ function startTitleRename() {
 }
 
 function setHostMode(on) {
+  if (!on) $("queueBtn").hidden = true;
   if (!on) $("hostTurnModel").hidden = true;
+  if (!on) $("turnPermission").hidden = true;
   if (!on && $("hostResumeHint")) $("hostResumeHint").hidden = true;
   document.body.classList.toggle("host-session-open", Boolean(on));
 }
@@ -506,10 +644,11 @@ function setHostMode(on) {
 function renderHostSessionDetails(session) {
   setHostMode(true);
   syncTurnModel(session);
+  syncPermissionLabel(session.session_id);
   const isResuming = session.resuming || state.hostResumes.has(session.session_id);
   const status = session.awaiting ? "Needs you" : isResuming ? "Resuming…" : session.status === "Running" ? "Working…" : "Idle";
   state.hostSessionStatus = session.status || "History";
-  $("chatMembers").textContent = `${status} · ${session.project_name} · ${session.agent_type} · ${session.session_id}`;
+  $("chatMembers").textContent = `${session.waiting_on_approval ? "Waiting for approval in Codex" : status} · ${session.project_name} · ${session.agent_type} · ${session.session_id}`;
 }
 
 // Keep the same form during transcript refreshes, including the pending send.
@@ -811,7 +950,7 @@ function renderPlanForm(permission, card) {
 async function loadPermissions() {
   if (document.hidden) return;
   try {
-    const payload = await api("/api/permissions");
+    const payload = await sharedRead("/api/permissions");
     state.permissions = payload.permissions || [];
     renderPermissions();
   } catch (error) {
@@ -921,16 +1060,59 @@ function syncHostComposer(session) {
   $("messageInput").disabled = !available || Boolean(state.hostSubagentId);
   $("messageInput").placeholder = !available
     ? "Folder unavailable; this session is read-only"
-    : busy ? "Queue a follow-up…" : "Message · @mention · /path";
-  $("sendBtn").disabled = $("messageInput").disabled;
-  $("sendBtn").textContent = busy ? "Queue" : "Send";
+    : busy ? "Send now or queue a follow-up…" : "Message · /commands";
+  const uploading = uploadingSessions.has(session.session_id);
+  $("sendBtn").disabled = $("messageInput").disabled || uploading;
+  $("sendBtn").textContent = uploading ? "Uploading…" : "Send";
+  $("queueBtn").hidden = !busy || $("sendBtn").disabled;
+}
+
+const drafts = new Map();
+const uploadingSessions = new Set();
+let draftKey = null;
+
+function switchDraft(key) {
+  if (key === draftKey) return;
+  const input = $("messageInput");
+  if (draftKey && (input.value || state.pendingAttachments.length)) {
+    drafts.set(draftKey, { text: input.value, files: state.pendingAttachments });
+  }
+  draftKey = key;
+  const draft = drafts.get(key);
+  drafts.delete(key);
+  window.SessionCommands.close();
+  hideMentionMenu();
+  input.value = draft?.text || "";
+  clearPendingAttachments();
+  state.pendingAttachments = draft?.files || [];
+  renderPendingAttachments();
 }
 
 async function openHostSession(sessionId, { preserveScroll = false } = {}) {
+  if (preserveScroll && (sessionId !== state.hostSessionId || state.hostOpening === state.hostSessionOpenRequest)) return;
   state.hostSubagentId = null;
   const requestId = ++state.hostSessionOpenRequest;
+  if (!preserveScroll) {
+    state.hostOpening = requestId;
+    $("stopRunBtn").hidden = !state.hostResumes.has(sessionId);
+    switchDraft("host:" + sessionId);
+    state.hostSessionId = state.currentChatId = sessionId;
+    state.hostSessionLastError.delete(sessionId);
+    for (const row of document.querySelectorAll("[data-host-id]")) {
+      row.classList.toggle("active", row.dataset.hostId === sessionId);
+    }
+    if (!state.hostSessionDetails.has(sessionId)) {
+      const summary = state.hostSessions.find(item => item.session_id === sessionId);
+      $("messages").textContent = "Loading session…";
+      $("hostResumeHint").hidden = true;
+      $("deleteChatBtn").disabled = true;
+      $("messageInput").disabled = $("sendBtn").disabled = true;
+      setChatTitle(summary?.title || "Loading session…", true);
+      if (summary) renderHostSessionDetails(summary);
+    }
+  }
   const cached = state.hostSessionDetails.get(sessionId);
-  if (cached && !preserveScroll && !cached.resuming) renderHostSession(cached, sessionId, requestId, preserveScroll);
+  if (cached && !preserveScroll) renderHostSession(cached, sessionId, requestId, preserveScroll);
   try {
     const session = await api(`/api/host-sessions/${encodeURIComponent(sessionId)}`);
     if (requestId !== state.hostSessionOpenRequest || (!state.hostSessionsView && !state.activeServerId)) return;
@@ -954,6 +1136,8 @@ async function openHostSession(sessionId, { preserveScroll = false } = {}) {
       row.textContent = `Unable to load host session: ${message}`;
     }
     console.warn("Unable to load host session", sessionId, error);
+  } finally {
+    if (state.hostOpening === requestId) state.hostOpening = null;
   }
 }
 
@@ -969,7 +1153,7 @@ function renderHostSession(session, sessionId, requestId, preserveScroll) {
   state.hostMessagesStatus = session.status || "History";
   state.hostSessionLastError.delete(sessionId);
   $("deleteChatBtn").disabled = true;
-  if (state.hostSessionsView) renderUnonboardedHostSessions(); else renderProjectHostSessions();
+  window.SessionCommands.refresh();
   syncHostComposer(session);
   const hostHint = $("hostResumeHint");
   hostHint.textContent = session.resume_hint || "";
@@ -984,6 +1168,7 @@ function renderHostSession(session, sessionId, requestId, preserveScroll) {
   let previousAuthor = null;
   (session.messages || []).forEach((message) => {
     const row = document.createElement("article");
+    row.dataset.transcriptKey = transcriptKey(message);
     const author = message.author_label || message.author_id;
     const showAuthor = !["user", "system"].includes(message.author_type) && author !== previousAuthor;
     row.className = `message ${message.author_type}${showAuthor ? " show-author" : ""}`;
@@ -993,6 +1178,11 @@ function renderHostSession(session, sessionId, requestId, preserveScroll) {
   });
   state.hostSessionMessages.set(session.session_id, session.messages || []);
   renderHostPendingPrompts(session.session_id, session.messages || []);
+  for (const item of state.hostPendingPrompts.get(session.session_id) || []) {
+    if (item.failed && !item.cancelled && item.request_id && !checkedFailures.has(item)) {
+      void reconcileFailedPrompt(session.session_id, item);
+    }
+  }
   if (session.resuming && !state.hostResumes.has(session.session_id)) {
     state.hostResumes.set(session.session_id, true);
     void resumeHostSessionInBackground(session.session_id, "", { attach: true });
@@ -1049,6 +1239,24 @@ async function openHostSubagent(parentId, subId) {
   } catch (error) { console.warn("Unable to load sub-agent", error); }
 }
 
+// Native transcripts have no message IDs and only expose a rolling window.
+// Keep a small placement hint, never another copy of the preceding message.
+function transcriptKey(message) {
+  if (message.message_id) return message.message_id;
+  let hash = 0;
+  for (const char of message.body || "") hash = (Math.imul(hash, 31) + char.codePointAt(0)) | 0;
+  return message.author_type + ":" + hash;
+}
+
+function positionFailedPrompt(row, item) {
+  const rows = [...document.querySelectorAll("#messages [data-transcript-key]")];
+  // Older saved failures have no position. Keep them before newer history.
+  const limit = Math.min(item.position ?? 0, rows.length);
+  let index = limit;
+  while (index && rows[index - 1].dataset.transcriptKey !== item.after) index--;
+  if (rows[index]) rows[index].before(row);
+}
+
 // A host-session prompt stays visible until the transcript confirms it, including after a failed resume.
 function appendPendingUserRow(body, note = "", pending = null) {
   const row = document.createElement("article");
@@ -1056,7 +1264,7 @@ function appendPendingUserRow(body, note = "", pending = null) {
   row.dataset.pending = "1";
   if (pending?.request_id) row.dataset.requestId = pending.request_id;
   row.innerHTML = `<div class="message-avatar">${initials("You")}</div><div class="message-body"><header><strong>You</strong><time>sending…</time></header><div class="message-content">${renderMarkdown(body)}</div></div>`;
-  if (pending?.queued && !pending.failed) note = note ? `Queued · ${note}` : "Queued";
+  if (pending?.queued && !pending.failed && pending.queueReason) note = pending.queueReason;
   if (note) {
     const extra = document.createElement("div");
     extra.className = "pending-note";
@@ -1066,6 +1274,19 @@ function appendPendingUserRow(body, note = "", pending = null) {
   $("messages").appendChild(row);
   if (pending?.queued) row.querySelector("time").textContent = "Queued";
   if (pending?.completed) row.querySelector("time").textContent = "sent · awaiting transcript";
+  if (pending?.canPromote && pending.queued && !pending.failed && !pending.posting && !pending.completed) {
+    const sessionId = state.hostSessionId;
+    const now = document.createElement("button");
+    now.className = "secondary-button";
+    now.type = "button";
+    now.textContent = "Send now";
+    now.onclick = () => {
+      if (state.hostSessionId !== sessionId || !pending.queued || pending.posting) return;
+      now.disabled = true;
+      void sendLiveHostTurn(sessionId, pending, true);
+    };
+    row.querySelector(".message-body").appendChild(now);
+  }
   if (pending?.partial_text) appendPendingAssistantText(pending.request_id, pending.partial_text);
   if (pending?.failed) markPendingPromptFailed(row, pending);
   $("messages").scrollTop = $("messages").scrollHeight;
@@ -1077,12 +1298,13 @@ function countUserMessages(messages, body) {
   return (messages || []).filter((message) => message.author_type === "user" && String(message.body || "").trim() === wanted).length;
 }
 
-function appendHostSessionPrompt(sessionId, body, queued = false, model = "", id = "") {
+function appendHostSessionPrompt(sessionId, body, queued = false, model = "", id = "", retryPrompt = null) {
   // baseline: how many identical prompts the transcript already holds, so a repeated "continue" is not
   // mistaken for the one we are still waiting to see.
   const known = state.hostSessionMessages.get(sessionId) || [];
   const prior = state.hostPendingPrompts.get(sessionId) || [];
-  const pending = prior.filter((item) => !(item.failed && item.body.trim() === body.trim()));
+  const pending = prior.filter((item) => retryPrompt ? item !== retryPrompt
+    : !(item.failed && item.body.trim() === body.trim()));
   for (const row of document.querySelectorAll("#messages [data-pending]")) {
     if (prior.some((item) => !pending.includes(item) && item.request_id === row.dataset.requestId)) row.remove();
   }
@@ -1090,11 +1312,13 @@ function appendHostSessionPrompt(sessionId, body, queued = false, model = "", id
   const priorCounts = pending.filter((item) => item.body.trim() === body.trim())
     .map((item) => (item.baseline || 0) + 1);
   const baseline = Math.max(countUserMessages(known, body), ...priorCounts);
-  const prompt = { request_id: requestId, body, queued, baseline, model };
+  const prompt = { request_id: requestId, body, queued, baseline, model,
+    position: retryPrompt?.position ?? known.length, after: retryPrompt?.after ?? (known.length ? transcriptKey(known.at(-1)) : "") };
   pending.push(prompt);
   state.hostPendingPrompts.set(sessionId, pending);
   saveHostPendingPrompts();
-  appendPendingUserRow(body, model, prompt);
+  const row = appendPendingUserRow(body, model, prompt);
+  if (retryPrompt) positionFailedPrompt(row, prompt);
   return requestId;
 }
 
@@ -1110,7 +1334,10 @@ function renderHostPendingPrompts(sessionId, messages) {
     : visible;
   if (remaining.length) state.hostPendingPrompts.set(sessionId, remaining); else state.hostPendingPrompts.delete(sessionId);
   saveHostPendingPrompts();
-  visible.forEach((item) => appendPendingUserRow(item.body, item.error || item.model || "", item));
+  visible.forEach((item) => {
+    const row = appendPendingUserRow(item.body, item.model || "", item);
+    if (item.failed) positionFailedPrompt(row, item);
+  });
 }
 
 function appendPendingAssistantText(requestId, text) {
@@ -1126,18 +1353,75 @@ function appendPendingAssistantText(requestId, text) {
   partial.textContent = text;
 }
 
+// Old clients could flag a whole queue as failed. Only a matching receipt
+// can restore a saved entry to active tracking. Never POST it again here.
+const checkedFailures = new WeakSet();
+async function reconcileFailedPrompt(sessionId, item) {
+  checkedFailures.add(item);
+  const receipt = await api(`/api/host-sessions/${encodeURIComponent(sessionId)}/resume?request_id=${encodeURIComponent(item.request_id)}`).catch(() => null);
+  if (!receipt) {
+    checkedFailures.delete(item);
+    return;
+  }
+  if (receipt.request_id !== item.request_id || !["queued", "running", "completed"].includes(receipt.status)) return;
+  if (!state.hostPendingPrompts.get(sessionId)?.includes(item) || !item.failed) return;
+  delete item.failed;
+  delete item.error;
+  item.accepted = true;
+  item.completed = receipt.status === "completed";
+  item.queued = !item.completed;
+  if (receipt.reply) item.partial_text = receipt.reply;
+  saveHostPendingPrompts();
+  if (state.hostSessionId === sessionId && !state.hostSubagentId) void refreshHostDetail(sessionId);
+  followQueuedHostTurn(sessionId);
+}
+
 function markPendingPromptFailed(row, pending) {
   row.classList.add("failed");
   const time = row.querySelector("time");
-  if (time) time.textContent = pending.cancelled ? "stopped · kept here" : "failed · kept here";
+  if (time) time.textContent = pending.cancelled ? "Stopped" : "Failed";
   if (row.querySelector("[data-retry]")) return;
   const retry = document.createElement("button");
   retry.type = "button";
   retry.className = "secondary-button";
   retry.dataset.retry = "1";
   retry.textContent = "Retry";
-  retry.onclick = () => { $("messageInput").value = pending.body; $("messageInput").focus(); };
-  row.appendChild(retry);
+  retry.onclick = () => {
+    if (state.hostSessionId === sessionId && state.hostPendingPrompts.get(sessionId)?.includes(pending)) {
+      void sendMessage(pending);
+    }
+  };
+  const sessionId = state.hostSessionId;
+  const dismiss = document.createElement("button");
+  dismiss.type = "button";
+  dismiss.className = "secondary-button";
+  dismiss.textContent = "Dismiss";
+  dismiss.onclick = () => {
+    const items = state.hostPendingPrompts.get(sessionId) || [];
+    const remaining = items.filter((item) => item !== pending);
+    if (remaining.length) state.hostPendingPrompts.set(sessionId, remaining);
+    else state.hostPendingPrompts.delete(sessionId);
+    saveHostPendingPrompts();
+    row.remove();
+  };
+  const header = row.querySelector("header");
+  header.appendChild(retry);
+  header.appendChild(dismiss);
+  if (pending.error) {
+    const note = document.createElement("div");
+    note.className = "pending-note host-session-error";
+    note.textContent = pending.error;
+    if (pending.detail) {
+      const details = document.createElement("details");
+      const summary = document.createElement("summary");
+      summary.textContent = "Details";
+      const raw = document.createElement("pre");
+      raw.textContent = pending.detail;
+      details.append(summary, raw);
+      note.appendChild(details);
+    }
+    row.querySelector(".message-body").appendChild(note);
+  }
 }
 
 function formatClock(seconds) {
@@ -1149,8 +1433,9 @@ function formatClock(seconds) {
 function renderHostResumeProgress(sessionId, status) {
   if (state.hostSessionId !== sessionId) return;
   const loading = status.stage === "starting";
-  $("sendBtn").textContent = "Queue";
-  $("messageInput").placeholder = `${loading ? "Loading session" : "Working"}… ${formatClock(status.elapsed)} · Queue a follow-up`;
+  $("sendBtn").textContent = "Send";
+  $("queueBtn").hidden = false;
+  $("messageInput").placeholder = `${loading ? "Loading session" : "Working"}… ${formatClock(status.elapsed)} · Send now or queue`;
   $("stopRunBtn").hidden = false;
   $("stopRunBtn").disabled = false;
   $("stopRunBtn").textContent = "Stop";
@@ -1280,30 +1565,100 @@ function transferPendingHostPrompts(sourceId, returnedId) {
   if (state.hostSessionId === sourceId) state.hostSessionId = returnedId;
 }
 
+// A live input belongs to the running turn. Never start a second resume
+// unless the provider explicitly confirms that nothing was sent.
+function sendLiveHostTurn(sessionId, item, promote = false) {
+  const id = item.request_id;
+  const submit = async () => {
+    if (item.completed || item.failed || !state.hostPendingPrompts.get(sessionId)?.includes(item)) return;
+    const serverQueued = promote && item.accepted;
+    item.posting = true;
+    item.steering = true;
+    item.queued = false;
+    saveHostPendingPrompts();
+    const base = `/api/host-sessions/${encodeURIComponent(sessionId)}`;
+    try {
+      let receipt;
+      try {
+        receipt = await api(base + "/steer", {
+          method: "POST", headers: { "X-Agent-Slack-Server": "host" },
+          body: JSON.stringify({body: item.prompt ?? item.body, attachment_ids: item.attachment_ids,
+            request_id: id, promote: Boolean(serverQueued)}),
+        });
+      } catch (error) {
+        if (error.code === "steer_unavailable" && !serverQueued) {
+          item.queued = true;
+          item.canPromote = true;
+          item.queueReason = "Live input unavailable. Waiting for the next turn.";
+          if (state.hostResumes.has(sessionId) || state.hostSessions.find(s => s.session_id === sessionId)?.resuming)
+            enqueueHostTurn(sessionId, id, item.body);
+          return;
+        }
+        receipt = await api(base + "/resume?request_id=" + encodeURIComponent(id)).catch(() => null);
+        if (receipt?.request_id !== id) throw error;
+      }
+      if (receipt?.request_id !== id || !["completed", "queued", "running"].includes(receipt.status))
+        throw Error(receipt?.error || "Delivery unconfirmed. Check the transcript before retrying.");
+      item.accepted = true;
+      item.completed = receipt.status === "completed";
+      item.queued = !item.completed;
+      item.canPromote = false;
+    } catch (error) {
+      item.failed = true;
+      item.error = error.message;
+    } finally {
+      delete item.posting;
+      delete item.steering;
+      saveHostPendingPrompts();
+      if (state.hostSessionId === sessionId) void refreshHostDetail(sessionId);
+    }
+  };
+  const post = Promise.resolve(state.hostPosts.get(sessionId)).then(submit, submit);
+  state.hostPosts.set(sessionId, post);
+  return post.finally(() => {
+    if (state.hostPosts.get(sessionId) === post) state.hostPosts.delete(sessionId);
+    followQueuedHostTurn(sessionId);
+  });
+}
+
 // Serialize the short POSTs, not the agent runs. A suspended phone can leave
 // the queued turns with the server while it waits for the first reply.
 function enqueueHostTurn(sessionId, requestId, body) {
   const pending = state.hostPendingPrompts.get(sessionId);
   const item = pending.find((p) => p.request_id === requestId);
   const submit = async () => {
-    if (item.failed || !item.queued) return;
+    if (item.failed || !item.queued || item.accepted) return;
     // An older server may have rejected the preceding follow-up as busy.
     // Keep the rest local too so a later POST cannot overtake it.
     if (pending.slice(0, pending.indexOf(item)).some((p) => p.queued && !p.accepted && !p.failed)) return;
+    // If the page closes mid-POST, recovery must check status before any resend.
+    item.posting = true;
+    saveHostPendingPrompts();
     try {
       await api(`/api/host-sessions/${encodeURIComponent(sessionId)}/resume`, {
-        method: "POST", body: JSON.stringify({ body, request_id: requestId, model: item.model, queue_if_busy: true }),
+        method: "POST", headers: item.attachment_ids ? { "X-Agent-Slack-Server": "host" } : {},
+        body: JSON.stringify({ body: item.prompt ?? body, attachment_ids: item.attachment_ids, permission_mode: item.permission_mode, request_id: requestId, model: item.model, queue_if_busy: true }),
       });
       item.accepted = true;
     } catch (error) {
       // Older servers reject concurrent turns. Only that definite rejection
       // is safe to retry locally when the active turn finishes.
       if (error.status === 400 && /already running/i.test(error.message)) return;
+      if (!error.status || error.status >= 500) {
+        // The active job may be a different turn. Look up this queue entry by ID.
+        const receipt = await api(`/api/host-sessions/${encodeURIComponent(sessionId)}/resume?request_id=${encodeURIComponent(requestId)}`).catch(() => null);
+        if (receipt?.request_id === requestId) {
+          item.accepted = true;
+          return;
+        }
+      }
       item.failed = true;
       item.error = error.status ? error.message : "Delivery uncertain. Check the transcript before retrying.";
       if (state.hostSessionId === sessionId) void openHostSession(sessionId, { preserveScroll: true });
     } finally {
+      delete item.posting;
       saveHostPendingPrompts();
+      if (item.canPromote && state.hostSessionId === sessionId) void refreshHostDetail(sessionId);
     }
   };
   const post = Promise.resolve(state.hostPosts.get(sessionId)).then(submit, submit);
@@ -1322,6 +1677,7 @@ function followQueuedHostTurn(sessionId) {
   if (!session?.available || (!next.accepted && (session.resuming || session.status === "Running"))) return;
   state.hostResumes.set(sessionId, true);
   if (!next.accepted) {
+    next.deferUntilIdle = true;
     next.queued = false;
     saveHostPendingPrompts();
   }
@@ -1333,12 +1689,15 @@ async function resumeHostSessionInBackground(sessionId, body, options) {
   const attach = Boolean(options && options.attach);
   let requestId = options?.requestId || "";
   let activeSessionId = sessionId;
+  let delivered = false;
   try {
     if (!requestId) requestId = (state.hostPendingPrompts.get(sessionId) || []).find((item) => !item.queued && !item.failed && !item.completed)?.request_id || "";
     if (!attach) {
-      const model = state.hostPendingPrompts.get(sessionId)?.find((p) => p.request_id === requestId)?.model;
+      const item = state.hostPendingPrompts.get(sessionId)?.find((p) => p.request_id === requestId);
+      const model = item?.model;
       const postResume = (id) => api(`/api/host-sessions/${encodeURIComponent(id)}/resume`, {
-        method: "POST", body: JSON.stringify({ body, request_id: requestId, model }),
+        method: "POST", headers: item?.attachment_ids ? { "X-Agent-Slack-Server": "host" } : {},
+        body: JSON.stringify({ body: item?.prompt ?? body, attachment_ids: item?.attachment_ids, permission_mode: item?.permission_mode, defer_until_idle: item?.deferUntilIdle, request_id: requestId, model }),
       });
       try {
         const post = postResume(activeSessionId);
@@ -1347,10 +1706,10 @@ async function resumeHostSessionInBackground(sessionId, body, options) {
           if (state.hostPosts?.get(sessionId) === post) state.hostPosts.delete(sessionId);
         }
       } catch (error) {
-        if (!error.status && requestId) {
+        if ((!error.status || error.status >= 500) && requestId) {
           // A dropped POST response does not mean the native turn failed.
           // Reconnect only to this request, never replay an uncertain send.
-          const status = await api(`/api/host-sessions/${encodeURIComponent(activeSessionId)}/resume`);
+          const status = await api(`/api/host-sessions/${encodeURIComponent(activeSessionId)}/resume?request_id=${encodeURIComponent(requestId)}`);
           if (status.request_id !== requestId) throw error;
         } else {
           if (error.status !== 404 || error.code !== "host_session_not_found") throw error;
@@ -1367,10 +1726,15 @@ async function resumeHostSessionInBackground(sessionId, body, options) {
       }
     }
     const resumed = await waitForHostSessionResume(activeSessionId, requestId);
+    delivered = true;
     const records = state.hostPendingPrompts.get(state.hostResumeAliases.get(sessionId) || sessionId) || [];
     const sent = records.find((item) => item.request_id === requestId);
     if (sent) {
       sent.completed = true;
+      sent.queued = false;
+      delete sent.failed;
+      delete sent.error;
+      delete sent.cancelled;
       sent.partial_text = resumed.reply || sent.partial_text;
       saveHostPendingPrompts();
     }
@@ -1382,50 +1746,37 @@ async function resumeHostSessionInBackground(sessionId, body, options) {
       await openHostSession(returnedId, { preserveScroll: true });
     }
   } catch (error) {
+    if (delivered) {
+      console.warn("Could not refresh the transcript after delivery", error);
+      return;
+    }
     const pendingSessionId = state.hostResumeAliases.get(sessionId) || sessionId;
     const pending = state.hostPendingPrompts.get(pendingSessionId) || [];
     pending.forEach((item) => {
-      if (item.request_id === requestId || (!requestId && !item.queued) || (item.queued && !error.lost)) {
+      // Accepted turns have individual receipts, including server cancellations.
+      if (item.completed || item.failed) return;
+      if (item.request_id === requestId || (item.queued && !item.accepted && !error.lost && !state.hostPosts?.has(sessionId))) {
         item.failed = true;
-        item.error = item.queued ? "Queue stopped. Review before retrying." : error.message;
+        item.error = item.request_id === requestId ? error.friendlyMessage || error.message : "Queue stopped.";
+        if (item.request_id === requestId && error.detail) item.detail = error.detail;
         item.cancelled = Boolean(error.cancelled);
       }
     });
     if (pending.length) state.hostPendingPrompts.set(pendingSessionId, pending);
     saveHostPendingPrompts();
-    document.querySelectorAll("#messages [data-pending]").forEach((row) => {
-      const item = pending.find((candidate) => candidate.request_id === row.dataset.requestId);
-      if (item?.failed) markPendingPromptFailed(row, item);
-    });
-    if (state.hostSessionId === sessionId || state.hostSessionId === pendingSessionId) {
-      const row = document.createElement("article");
-      row.className = "message host-session-error";
-      row.setAttribute("role", "status");
-      row.textContent = error.lost ? error.message : error.cancelled ? "Stopped. Your message is back in the box."
-        : error.friendlyMessage || `Unable to continue native session: ${error.message}`;
-      if (error.detail) {
-        const details = document.createElement("details");
-        const summary = document.createElement("summary");
-        summary.textContent = "Details";
-        const raw = document.createElement("pre");
-        raw.textContent = error.detail;
-        details.append(summary, raw);
-        row.appendChild(details);
+    if (state.hostSessionId === pendingSessionId && !state.hostSubagentId) {
+      document.querySelectorAll("#messages [data-pending]").forEach((row) => {
+        const item = pending.find((candidate) => candidate.request_id === row.dataset.requestId);
+        if (item?.failed) markPendingPromptFailed(row, item);
+      });
+      // A missing session may have no pending record or transcript to draw.
+      if (error.friendlyMessage && body && !pending.some((item) => item.request_id === requestId)) {
+        const missing = { failed: true, error: error.friendlyMessage, request_id: requestId, body, baseline: 0 };
+        pending.push(missing);
+        state.hostPendingPrompts.set(pendingSessionId, pending);
+        saveHostPendingPrompts();
+        appendPendingUserRow(body, "", missing);
       }
-      if (!error.lost && body && !pending.some((item) => item.request_id === requestId && item.body === body)) {
-        const retry = document.createElement("button");
-        retry.type = "button";
-        retry.className = "secondary-button";
-        retry.textContent = "Retry";
-        retry.onclick = () => {
-          $("messageInput").value = body;
-          $("messageInput").focus();
-        };
-        row.appendChild(retry);
-      }
-      $("messages").appendChild(row);
-      if (body && !$("messageInput").value) $("messageInput").value = body;
-      $("messages").scrollTop = $("messages").scrollHeight;
     }
   } finally {
     state.hostResumes.delete(sessionId);
@@ -1481,7 +1832,9 @@ function renderEmptyServerState() {
 }
 
 async function loadAgents() {
-  const payload = await api("/api/agents");
+  const serverId = state.activeServerId;
+  const payload = await sharedRead("/api/agents");
+  if (serverId !== state.activeServerId || state.hostSessionsView) return;
   state.agents = payload.agents || [];
   $("agentCount").textContent = String(state.agents.length);
   renderAgents();
@@ -1500,7 +1853,9 @@ function applyChatList(chats) {
 }
 
 async function loadChats({ openFirst = true } = {}) {
-  const payload = await api("/api/chats");
+  const serverId = state.activeServerId;
+  const payload = await sharedRead("/api/chats");
+  if (serverId !== state.activeServerId || state.hostSessionsView) return;
   applyChatList(payload.chats || []);
   const deepLinkChat = new URLSearchParams(window.location.hash.slice(1)).get("chat");
   if (deepLinkChat && state.chats.some((chat) => chat.chat_id === deepLinkChat)) {
@@ -1524,9 +1879,15 @@ function renderNoChatState() {
 }
 
 async function openChat(chatId) {
+  const request = ++state.hostSessionOpenRequest;
+  switchDraft("project:" + state.activeServerId + ":" + chatId);
+  state.hostSessionId = null;
+  state.currentChatId = chatId;
+  $("messageInput").disabled = $("sendBtn").disabled = true;
   try {
     const chat = await api(`/api/chats/${chatId}`);
     try { await loadRunnerOptions(); } catch (error) { console.warn("Unable to load runner options", error); }
+    if (request !== state.hostSessionOpenRequest) return;
     state.hostSessionId = null; setHostMode(false);
     ["runAgentsBtn", "autoMeetingBtn", "manualMeetingBtn"].forEach((id) => { $(id).disabled = !state.activeServerId; });
     $("messageInput").disabled = !state.activeServerId;
@@ -1542,6 +1903,7 @@ async function openChat(chatId) {
     renderAgents();
     if (state.mobileSidebarOpen) setMobileSidebarOpen(false);
   } catch (error) {
+    if (request !== state.hostSessionOpenRequest) return;
     console.warn("Unable to open chat", chatId, error);
     state.currentChatId = null;
     state.currentChatUpdatedAt = null;
@@ -1558,8 +1920,8 @@ async function syncChatState() {
   const serverId = state.activeServerId;
   state.syncInProgress = true;
   try {
-    const payload = await api("/api/chats");
-    if (serverId !== state.activeServerId) return;
+    const payload = await sharedRead("/api/chats");
+    if (serverId !== state.activeServerId || state.hostSessionId || state.hostSessionsView) return;
     applyChatList(payload.chats || []);
 
     if (!state.currentChatId) {
@@ -1716,6 +2078,7 @@ async function renderChat(chat) {
   let previousAuthor = null;
   chatSync.visibleMessages(chat.messages).forEach((message) => {
     const row = document.createElement("article");
+    row.dataset.transcriptKey = transcriptKey(message);
     const author = message.author_label || message.author_id;
     const showAuthor = !["user", "system"].includes(message.author_type) && author !== previousAuthor;
     row.className = `message ${message.author_type}${showAuthor ? " show-author" : ""}`;
@@ -1742,8 +2105,16 @@ async function renderChat(chat) {
     previousAuthor = author;
   });
   for (const item of (state.projectQueue || []).filter(isCurrentProjectTurn)) {
-    item.row = appendPendingUserRow(item.body, item.attachmentNote, { queued: true });
-    if (item.failed) showProjectRetry(item);
+    if (item.failed && item.requestId && chat.messages.some((m) => m.metadata?.idempotency_key === item.requestId)) {
+      state.projectQueue.splice(state.projectQueue.indexOf(item), 1);
+      continue;
+    }
+    item.row = appendPendingUserRow(item.body, item.attachmentNote, { queued: !item.steering });
+    if (item.promotable && !item.failed && !item.steering) offerProjectSendNow(item);
+    if (item.failed) {
+      positionFailedPrompt(item.row, item);
+      showProjectRetry(item);
+    }
   }
   messages.scrollTop = followLatest ? messages.scrollHeight : previousScrollTop;
 }
@@ -2539,6 +2910,7 @@ function applyActiveRun(run, chatId = state.currentChatId) {
     $("deleteChatBtn").disabled = !state.currentChatId;
     $("sendBtn").disabled = false;
     $("sendBtn").textContent = "Send";
+    $("queueBtn").hidden = true;
     if (state.projectQueue?.length) void drainProjectQueue();
     return;
   }
@@ -2556,7 +2928,8 @@ function applyActiveRun(run, chatId = state.currentChatId) {
   $("stopRunBtn").textContent = "Stop Run";
   $("deleteChatBtn").disabled = true;
   $("sendBtn").disabled = false;
-  $("sendBtn").textContent = "Queue";
+  $("sendBtn").textContent = "Send";
+  $("queueBtn").hidden = false;
 
   const runningTasks = (run.tasks || []).filter((task) => task.status === "running");
   const runningTaskIds = new Set(runningTasks.map((task) => task.task_id));
@@ -2867,7 +3240,8 @@ async function runChatStream(payload, chatId = state.currentChatId) {
   state.currentRunChatId = chatId;
   $("deleteChatBtn").disabled = true;
   $("sendBtn").disabled = false;
-  $("sendBtn").textContent = "Queue";
+  $("sendBtn").textContent = "Send";
+  $("queueBtn").hidden = false;
   try {
     await streamApi(`/api/chats/${chatId}/run-stream`, payload, async (event) => {
       if ((event.type === "agent_completed" || event.type === "run_completed") && chatId === state.currentChatId) {
@@ -2900,6 +3274,7 @@ async function runChatStream(payload, chatId = state.currentChatId) {
     $("deleteChatBtn").disabled = !state.currentChatId;
     $("sendBtn").disabled = false;
     $("sendBtn").textContent = "Send";
+    $("queueBtn").hidden = true;
     if (state.currentChatId === chatId || state.currentChatId === resultChatId) {
       await openChat(resultChatId);
     } else {
@@ -3281,31 +3656,88 @@ async function attachPathToComposer(rawPath) {
 
 const SLASH_PATH_COMMAND = /^\/path\s+(.+)$/;
 
-async function sendMessage() {
+async function sendMessage(retryPrompt, queueOnly = false) {
   if (!state.currentChatId) return;
-  const body = $("messageInput").value.trim();
+  let body = retryPrompt?.body ?? $("messageInput").value.trim();
   if (!body && !state.pendingAttachments.length) return;
   $("uploadError").hidden = true;
   const pathCommand = body.match(SLASH_PATH_COMMAND);
   if (state.hostSessionId) {
-    if (pathCommand || state.pendingAttachments.length) {
-      alert("Attachments are not available when continuing a native host session.");
-      return;
-    }
     const sessionId = state.hostSessionId;
-    const session = state.hostSessions.find((item) => item.session_id === sessionId) || state.launchingSessions.get(sessionId);
-    if (!session?.available || state.hostSubagentId) return;
+    const session = currentNativeSession();
+    if (!session?.available || state.hostSubagentId || uploadingSessions.has(sessionId)) return;
+    const command = !retryPrompt && window.SessionCommands.parse(body, session);
+    window.SessionCommands.close();
+    if (command?.action) {
+      $("messageInput").value = "";
+      return runSessionCommand(command.action, session);
+    }
+    if (!retryPrompt && pathCommand) return alert("Use the attachment button to upload a file from this device.");
+    if (command?.body) body = command.body;
+    if (!retryPrompt && /^\/compact(?:\s|$)/.test(body)) {
+      if (state.pendingAttachments.length) return alert("Remove attachments before compacting.");
+      if (!session.permission_modes) return alert("Reload after the Mac backend updates.");
+    }
+    let delivery = retryPrompt;
+    // Older daemons silently ignore attachment_ids on native resume.
+    if ((retryPrompt?.attachment_ids || (!retryPrompt && state.pendingAttachments.length)) && !Array.isArray(session.commands)) {
+      return alert("Native file uploads need the updated Mac backend. Reopen Agent Slack on the Mac and refresh this session.");
+    }
+    if (!retryPrompt && state.pendingAttachments.length) {
+      const files = [...state.pendingAttachments];
+      const text = $("messageInput").value;
+      uploadingSessions.add(sessionId);
+      syncHostComposer(session);
+      try {
+        const uploads = await Promise.all(files.map(file => uploadAttachment(file, "host")));
+        if (state.hostSessionId !== sessionId || state.hostSubagentId || text !== $("messageInput").value ||
+            files.length !== state.pendingAttachments.length || files.some((file, i) => file !== state.pendingAttachments[i])) {
+          return alert("The conversation or draft changed during upload. Your draft was kept. Send it again when ready.");
+        }
+        delivery = { prompt: body, attachment_ids: uploads.map(file => file.attachment_id) };
+        body = [body, "Attached files:\n" + uploads.map(file => "- " + file.path).join("\n")].filter(Boolean).join("\n\n");
+        clearPendingAttachments();
+      } catch (error) {
+        return alert("File upload failed. Your draft was kept. " + error.message);
+      } finally {
+        uploadingSessions.delete(sessionId);
+        if (state.hostSessionId === sessionId) syncHostComposer(currentNativeSession() || session);
+      }
+    }
     const busy = state.hostResumes.has(sessionId) || session.resuming || session.status === "Running";
-    const model = $("hostTurnModel").value;
-    const requestId = appendHostSessionPrompt(sessionId, body, busy, model);
-    $("hostTurnModel").value = "";
-    $("messageInput").value = "";
+    const model = retryPrompt ? retryPrompt.model || "" : $("hostTurnModel").value;
+    const mode = retryPrompt ? retryPrompt.permission_mode : nextPermissions.get(sessionId);
+    const immediate = busy && !queueOnly && !model && !mode && !body.startsWith("/");
+    const requestId = appendHostSessionPrompt(sessionId, body, busy && !immediate, model, "", retryPrompt);
+    if (mode || delivery?.attachment_ids) {
+      const pending = state.hostPendingPrompts.get(sessionId).find(item => item.request_id === requestId);
+      pending.permission_mode = mode;
+      if (delivery?.attachment_ids) {
+        pending.prompt = delivery.prompt;
+        pending.attachment_ids = delivery.attachment_ids;
+      }
+      saveHostPendingPrompts();
+    }
+    if (!retryPrompt) {
+      nextPermissions.delete(sessionId);
+      syncPermissionLabel(sessionId);
+      $("hostTurnModel").value = "";
+      $("messageInput").value = "";
+    }
     if (busy) {
+      const item = state.hostPendingPrompts.get(sessionId).find(p => p.request_id === requestId);
+      if (immediate) return sendLiveHostTurn(sessionId, item);
+      if (!queueOnly) item.queueReason = "This request needs a separate turn.";
       if (state.hostResumes.has(sessionId) || session.resuming) enqueueHostTurn(sessionId, requestId, body);
+      if (!model && !mode && !body.startsWith("/")) {
+        item.canPromote = true;
+        saveHostPendingPrompts();
+        void refreshHostDetail(sessionId);
+      }
       return;
     }
     state.hostResumes.set(sessionId, true);
-    renderUnonboardedHostSessions();
+    if (state.hostSessionsView) renderUnonboardedHostSessions(); else renderProjectHostSessions();
     renderHostSessionDetails(session);
     syncHostComposer(session);
     syncHostProgress(session);
@@ -3320,16 +3752,69 @@ async function sendMessage() {
   }
   const currentChat = state.chats.find((chat) => chat.chat_id === state.currentChatId);
   const files = [...state.pendingAttachments];
-  const queued = state.runInProgress || state.sendingProjectMessage;
+  const live = state.runInProgress && !queueOnly && !files.length && state.currentRunChatId === state.currentChatId;
+  const queued = !live && (state.runInProgress || state.sendingProjectMessage);
   const attachmentNote = files.length ? `📎 ${files.map((file) => file.name).join(", ")}` : "";
   const row = appendPendingUserRow(body, attachmentNote, { queued });
-  state.projectQueue.push({
+  const transcript = document.querySelectorAll("#messages [data-transcript-key]");
+  const projectItem = {
+    position: transcript.length, after: transcript[transcript.length - 1]?.dataset.transcriptKey,
     chatId: state.currentChatId, serverId: state.activeServerId, body, files, row, attachmentNote,
+    requestId: globalThis.crypto?.randomUUID?.() || `chat-${Date.now()}-${Math.random().toString(36).slice(2)}`,
     payload: runPayloadForMessage(currentChat, body),
-  });
+    steering: live,
+    promotable: queueOnly && state.runInProgress && !files.length && state.currentRunChatId === state.currentChatId,
+  };
+  state.projectQueue.push(projectItem);
   $("messageInput").value = "";
   clearPendingAttachments();
+  if (live) return sendLiveProjectTurn(projectItem, state.currentRunId);
+  if (projectItem.promotable) offerProjectSendNow(projectItem);
   await drainProjectQueue();
+}
+
+function offerProjectSendNow(item) {
+  const button = document.createElement("button");
+  button.className = "secondary-button";
+  button.type = "button";
+  button.textContent = "Send now";
+  button.onclick = () => {
+    if (!isCurrentProjectTurn(item) || !state.runInProgress || state.currentRunChatId !== item.chatId
+      || !state.projectQueue.includes(item) || !item.promotable || item.steering || item.failed) return;
+    item.promotable = false;
+    item.steering = true;
+    button.remove();
+    item.row.querySelector("time").textContent = "sending…";
+    void sendLiveProjectTurn(item, state.currentRunId);
+  };
+  item.row.querySelector(".message-body").appendChild(button);
+}
+
+async function sendLiveProjectTurn(item, runId) {
+  const headers = { "X-Agent-Slack-Server": item.serverId };
+  const base = `/api/chats/${encodeURIComponent(item.chatId)}`;
+  try {
+    await api(base + "/messages", {method: "POST", headers, body: JSON.stringify({
+      body: item.body, idempotency_key: item.requestId, steer_if_busy: true, steer_run_id: runId
+    })});
+  } catch (error) {
+    if (error.code === "steer_unavailable") {
+      item.steering = false;
+      item.row.querySelector("time").textContent = "Queued";
+      return drainProjectQueue();
+    }
+    const chat = await api(base, {headers}).catch(() => null);
+    if (!chat?.messages?.some(m => m.metadata?.idempotency_key === item.requestId)) {
+      item.failed = true;
+      item.steering = false;
+      item.error = error.message;
+      showProjectRetry(item);
+      return;
+    }
+  }
+  const index = state.projectQueue.indexOf(item);
+  if (index >= 0) state.projectQueue.splice(index, 1);
+  item.row.querySelector("time").textContent = "Sent";
 }
 
 function isCurrentProjectTurn(item) {
@@ -3338,20 +3823,28 @@ function isCurrentProjectTurn(item) {
 
 async function drainProjectQueue() {
   if (state.runInProgress || state.streamAttached || state.sendingProjectMessage) return;
-  const item = state.projectQueue.find(isCurrentProjectTurn);
-  if (!item || item.failed) return;
+  const item = state.projectQueue.find((turn) => !turn.failed && !turn.steering && isCurrentProjectTurn(turn));
+  if (!item) return;
   state.sendingProjectMessage = true;
-  $("sendBtn").textContent = "Queue";
+  item.promotable = false;
+  $("sendBtn").textContent = "Send";
+  $("queueBtn").hidden = false;
   const { body, chatId, files, serverId, payload } = item;
   let stored = false;
   try {
     item.row.querySelector("time").textContent = "sending…";
     const uploads = await Promise.all(files.map((file) => uploadAttachment(file, serverId)));
     const headers = { "X-Agent-Slack-Server": serverId, "Content-Type": "application/json" };
-    await api(`/api/chats/${chatId}/messages`, {
-      method: "POST", headers,
-      body: JSON.stringify({ body, attachment_ids: uploads.map((file) => file.attachment_id) }),
-    });
+    try {
+      await api(`/api/chats/${chatId}/messages`, {
+        method: "POST", headers,
+        body: JSON.stringify({ body, idempotency_key: item.requestId, attachment_ids: uploads.map((file) => file.attachment_id) }),
+      });
+    } catch (error) {
+      if (error.status && error.status < 500) throw error;
+      const snapshot = await api(`/api/chats/${chatId}`, { headers }).catch(() => null);
+      if (!snapshot?.messages?.some((message) => message.metadata?.idempotency_key === item.requestId)) throw error;
+    }
     stored = true;
     state.projectQueue.splice(state.projectQueue.indexOf(item), 1);
     if (isCurrentProjectTurn(item)) await openChat(chatId);
@@ -3362,27 +3855,34 @@ async function drainProjectQueue() {
   } catch (error) {
     if (!stored) {
       item.failed = true;
+      item.error = error.message;
       showProjectRetry(item);
     }
-    if (isCurrentProjectTurn(item)) showAttachmentError(`Unable to send message: ${error.message}`);
+    if (stored && isCurrentProjectTurn(item)) showAttachmentError(`Message saved. Could not load the reply: ${error.message}`);
   } finally {
     state.sendingProjectMessage = false;
-    if (isCurrentProjectTurn(item) && !state.runInProgress) $("sendBtn").textContent = "Send";
+    if (isCurrentProjectTurn(item) && !state.runInProgress) $("queueBtn").hidden = true;
     if (state.projectQueue.length) void drainProjectQueue();
   }
 }
 
 function showProjectRetry(item) {
+  const note = item.row.querySelector(".pending-note");
+  if (note) note.textContent = item.attachmentNote || "";
   item.row.querySelector("time").textContent = "Delivery failed";
   const retry = document.createElement("button");
   retry.textContent = "Retry";
   retry.type = "button";
   retry.onclick = () => {
     retry.remove();
+    item.row.classList.remove("failed");
     item.failed = false;
     void drainProjectQueue();
   };
-  item.row.querySelector(".message-body").appendChild(retry);
+  retry.className = "secondary-button";
+  retry.title = item.error || "Retry";
+  item.row.classList.add("failed");
+  item.row.querySelector("header").appendChild(retry);
 }
 
 async function uploadAttachment(file, serverId = state.activeServerId) {
@@ -3684,7 +4184,8 @@ function formatTime(value) {
   }
 }
 
-$("sendBtn").onclick = sendMessage;
+$("sendBtn").onclick = () => sendMessage();
+$("queueBtn").onclick = () => sendMessage(null, true);
 $("attachBtn").onclick = openAttachmentPicker;
 $("attachInput").addEventListener("change", handleAttachmentInputChange);
 $("voiceBtn").onclick = toggleVoice;
@@ -3701,7 +4202,76 @@ messageInputWrap.addEventListener("drop", (event) => {
   messageInputWrap.classList.remove("drag-active");
   if (event.dataTransfer?.files?.length) selectAttachments(event.dataTransfer.files);
 });
+function currentNativeSession() {
+  const id = state.hostSessionId;
+  if (!id || state.hostSubagentId) return null;
+  const detail = state.hostSessionDetails.get(id);
+  const summary = state.hostSessions.find(item => item.session_id === id) || state.launchingSessions.get(id);
+  return summary ? { ...detail, ...summary } : detail;
+}
+
+const nextPermissions = new Map();
+const permissionLabels = {
+  "": "Use provider settings", "read-only": "Read only", "workspace-write": "Write in workspace",
+  default: "Standard approvals", plan: "Plan only", acceptEdits: "Automatically accept edits",
+};
+
+function syncPermissionLabel(id) {
+  const mode = nextPermissions.get(id);
+  $("turnPermission").hidden = !mode || Boolean(state.hostSubagentId);
+  $("turnPermission").textContent = permissionLabels[mode] || "";
+}
+
+function choosePermissions(session) {
+  const id = session.session_id;
+  if (!session.permission_modes?.length) return alert("Permission modes unavailable. Refresh this session after updating the Mac app.");
+  const dialog = $("modeDialog");
+  $("modeInfo").textContent = (session.agent_type === "codex" ? "Codex sandbox" : "Claude Code mode") +
+    " · Applies to the next message in this chat, including a queued message.";
+  const selected = nextPermissions.get(id) || "";
+  $("modeOptions").replaceChildren(...["", ...session.permission_modes].map(mode => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = permissionLabels[mode] || mode;
+    button.setAttribute("aria-pressed", String(selected === mode));
+    button.onclick = () => {
+      dialog.close();
+      if (state.hostSessionId !== id) return;
+      if (mode) nextPermissions.set(id, mode);
+      else nextPermissions.delete(id);
+      syncPermissionLabel(id);
+      $("messageInput").focus();
+    };
+    return button;
+  }));
+  dialog.showModal();
+}
+$("turnPermission").onclick = () => choosePermissions(currentNativeSession());
+
+function runSessionCommand(action, session) {
+  switch (action) {
+    case "permissions": return choosePermissions(session);
+    case "compactUsage": return alert("Use /compact without arguments in Codex.");
+    case "context": {
+      const usage = session.context_usage;
+      const label = session.agent_type === "codex" ? "Last turn" : "Last request input including cache";
+      const count = usage?.tokens == null ? "Token count unavailable" :
+        label + " · " + usage.tokens.toLocaleString() + (usage.window ? " / " + usage.window.toLocaleString() : "") + " tokens";
+      return alert([session.agent_type, session.project_root, count, "Transcript · " + formatBytes(session.size_bytes || 0)].join("\n"));
+    }
+    case "help": return alert(window.SessionCommands.list(session).map(item => "/" + item.name + " — " + item.description).join("\n"));
+    case "status": return alert([session.title, session.agent_type, $("chatMembers").textContent].join("\n"));
+    case "new": return $("newHostSessionBtn").click();
+    case "stop": return state.hostResumes.has(session.session_id) ? stopCurrentRun() : alert("No Agent Slack turn to stop.");
+    case "model":
+      $("hostTurnModel").focus();
+      try { $("hostTurnModel").showPicker?.(); } catch {}
+  }
+}
+
+window.SessionCommands.bind({ input: $("messageInput"), getSession: currentNativeSession });
 $("messageInput").addEventListener("keydown", (event) => {
+  if (event.defaultPrevented) return;
   const firstMention = $("mentionMenu").querySelector("[data-mention-agent]");
   if (!$("mentionMenu").hidden && firstMention && ["Enter", "Tab"].includes(event.key)) {
     event.preventDefault();
@@ -3989,6 +4559,7 @@ document.addEventListener("click", (event) => {
   });
 });
 function refreshVisibleChat() {
+  scheduleSidebar(0);
   if (document.hidden && state.mobileSidebarOpen) setMobileSidebarOpen(false);
   if (document.hidden) historyButton.setAttribute("aria-expanded", "false");
   if (!document.hidden) { syncChatState(); loadPermissions(); if (state.hostSessionsView || state.activeServerId) loadAllSessions(); }
@@ -4010,15 +4581,26 @@ window.setInterval(() => {
 window.setInterval(() => { if (!document.hidden) loadPermissions(); }, 3000);
 
 async function initializeWorkspace() {
+  const version = ++startupVersion;
+  clearTimeout(startupTimer);
+  startupNotice?.remove();
   try {
-    if (!await initializeAuth()) return;
-    await loadServers();
+    if (!await initializeAuth() || version !== startupVersion) return;
+    if (!sidebarReady) await loadServers();
+    if (version !== startupVersion || state.hostSessionsView || state.hostSessionId) return;
     await loadActiveServer();
+    if (version !== startupVersion) return;
     await handleDeepLink();
+    startupDelay = 1000;
   } catch (error) {
-    if (error.status === 401) return; // api() opened the sign-in dialog.
+    if (version !== startupVersion || error.status === 401 || error.status === 403) return;
+    startupTimer = setTimeout(() => {
+      if (!state.hostSessionsView && !state.hostSessionId) void initializeWorkspace();
+    }, startupDelay);
+    startupDelay = Math.min(30000, startupDelay * 2);
     console.error(error);
     const notice = document.createElement("div");
+    startupNotice = notice;
     notice.className = "empty-server chat-open-error";
     notice.setAttribute("role", "alert");
     notice.textContent = error.status ? `Could not connect to Agent Slack (HTTP ${error.status}). ` : "Could not connect to Agent Slack. ";

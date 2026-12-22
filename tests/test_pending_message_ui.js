@@ -22,6 +22,7 @@ function harness() {
     constructor(tag) { this.tagName = tag; this.children = []; this.dataset = {}; this.className = ''; this.textContent = ''; this._html = ''; this.classList = { add: (name) => { if (!this.className.split(' ').includes(name)) this.className += ` ${name}`; } }; }
     appendChild(child) { this.children.push(child); return child; }
     querySelector(selector) {
+      if (selector === 'header') return this.header || (this.header = new Element('header'));
       if (selector === 'time') return this.time || (this.time = new Element('time'));
       if (selector === '[data-retry]') return this.children.find((child) => child.dataset.retry) || null;
       if (selector === '.pending-assistant') return this.children.find((child) => child.className.includes('pending-assistant')) || null;
@@ -43,7 +44,7 @@ function harness() {
     saveHostPendingPrompts: () => { persistence.saves += 1; },
     initials: () => 'Y', renderMarkdown: (text) => `<p>${text}</p>`,
   };
-  const names = ['appendPendingUserRow', 'countUserMessages', 'appendHostSessionPrompt', 'renderHostPendingPrompts', 'appendPendingAssistantText', 'markPendingPromptFailed', 'transferPendingHostPrompts'];
+  const names = ['transcriptKey', 'positionFailedPrompt', 'appendPendingUserRow', 'countUserMessages', 'appendHostSessionPrompt', 'renderHostPendingPrompts', 'appendPendingAssistantText', 'markPendingPromptFailed', 'transferPendingHostPrompts'];
   vm.runInNewContext(`${names.map(extractFunction).join('\n')}\nObject.assign(globalThis, { ${names.join(', ')} });`, context);
   return { context, messages, persistence };
 }
@@ -90,7 +91,7 @@ test('repeating an identical prompt is not confused with the one already in the 
 
 test('project-chat message is shown before the network round trip and retained for retry when not saved', () => {
   const send = extractFunction('sendMessage') + extractFunction('drainProjectQueue');
-  assert.ok(send.indexOf('appendPendingUserRow(body, attachmentNote, { queued })') < send.indexOf('uploadAttachment'), 'bubble before uploads/POST');
+  assert.ok(send.indexOf('appendPendingUserRow(body, attachmentNote, { queued })') < send.indexOf('uploadAttachment(file, serverId)'), 'bubble before uploads/POST');
   assert.ok(send.indexOf('appendPendingUserRow(body, attachmentNote, { queued })') < send.indexOf('/messages`'), 'bubble before the POST');
   assert.match(send, /let stored = false;[\s\S]*stored = true;[\s\S]*if \(!stored\) \{[\s\S]*item\.failed = true;[\s\S]*showProjectRetry\(item\)/);
   const resume = extractFunction('resumeHostSessionInBackground');
@@ -152,16 +153,16 @@ test('pending prompt and partial output move to the fork identity immediately', 
   assert.equal(context.state.hostPendingPrompts.has('s1'), false);
 });
 
-test('failed and cancelled prompts stay visible, offer retry, and restore composer text', () => {
+test('failed and cancelled prompts stay visible, offer retry, and preserve composer text', () => {
   const { context, messages } = harness();
   context.appendHostSessionPrompt('s1', 'keep this message');
   const pending = context.state.hostPendingPrompts.get('s1')[0];
   pending.failed = true;
   context.markPendingPromptFailed(messages.children[0], pending);
   assert.match(messages.children[0].className, /failed/);
-  assert.equal(messages.children[0].time.textContent, 'failed · kept here');
-  assert.equal(messages.children[0].children.at(-1).textContent, 'Retry');
-  assert.match(app, /if \(body && !\$\("messageInput"\).value\) \$\("messageInput"\)\.value = body/);
+  assert.equal(messages.children[0].time.textContent, 'Failed');
+  assert.equal(messages.children[0].header.children[0].textContent, 'Retry');
+  assert.doesNotMatch(extractFunction("resumeHostSessionInBackground"), /messageInput/);
   assert.match(app, /item\.cancelled = Boolean\(error\.cancelled\)/);
 });
 
@@ -265,4 +266,83 @@ test('slow native transcript reads render before a burst of updates refreshes ag
   await read;
   assert.equal(calls.length, 2);
   assert.equal(context.hostDetailRefreshes.size, 0);
+});
+
+test('a lost queue acknowledgement checks only that receipt without replaying', async () => {
+  const item = {request_id:'q',queued:true};
+  const state = {hostPosts:new Map(),hostPendingPrompts:new Map([['s',[item]]])};
+  const calls = [];
+  const context = {state, saveHostPendingPrompts(){}, followQueuedHostTurn(){},
+    api: async (path, options) => {
+      calls.push(path);
+      if (options) throw Object.assign(new Error('gateway'),{status:502});
+      return {request_id:'q',status:'queued'};
+    }};
+  vm.runInNewContext(extractFunction('enqueueHostTurn'),context);
+  context.enqueueHostTurn('s','q','follow up');
+  await state.hostPosts.get('s');
+  assert.equal(item.accepted,true);
+  assert.ok(!item.failed);
+  assert.deepEqual(calls,['/api/host-sessions/s/resume','/api/host-sessions/s/resume?request_id=q']);
+});
+
+test('a stale retry can be dismissed without dropping another queued prompt', () => {
+  const {context,messages} = harness();
+  context.appendHostSessionPrompt('s1','old',false,'','old');
+  context.appendHostSessionPrompt('s1','new',true,'','new');
+  const row=messages.children[0];
+  row.remove=()=>messages.children.shift();
+  const old=context.state.hostPendingPrompts.get('s1')[0];
+  old.failed=true;
+  context.markPendingPromptFailed(row,old);
+  row.header.children.find(e=>e.textContent==='Dismiss').onclick();
+  assert.equal(context.state.hostPendingPrompts.get('s1').length,1);
+  assert.equal(context.state.hostPendingPrompts.get('s1')[0].request_id,'new');
+});
+
+test('failed prompt keeps its place across reload, then disappears on transcript confirmation', () => {
+  const {context, messages} = harness();
+  const before = user('before');
+  context.state.hostSessionMessages.set('s1', [before]);
+  context.appendHostSessionPrompt('s1','failed question',true);
+  const saved = JSON.parse(JSON.stringify(context.state.hostPendingPrompts.get('s1')));
+  saved[0].failed = true;
+  context.state.hostPendingPrompts.set('s1',saved);
+  messages.children = [before,user('later')].map(m=>({
+    dataset:{transcriptKey:context.transcriptKey(m)},
+    before(row) {messages.children.splice(messages.children.indexOf(row),1); messages.children.splice(messages.children.indexOf(this),0,row);}
+  }));
+  context.document.querySelectorAll = () => [...messages.children].filter(r=>r.dataset.transcriptKey);
+  context.renderHostPendingPrompts('s1',[before,user('later')]);
+  assert.equal(messages.children[1].header.children[0].textContent,'Retry');
+  assert.equal(messages.children.length,3);
+  context.renderHostPendingPrompts('s1',[before,user('failed question'),user('later')]);
+  assert.ok(!context.state.hostPendingPrompts.has('s1'));
+});
+
+test('live delivery never queues on a missing acknowledgement and looks up only that request', async () => {
+  for (const outcome of ['lost', 'unavailable', 'unknown']) {
+    const item = {request_id:'live',body:'please adjust'};
+    const calls = [];
+    const state = {hostPosts:new Map(),hostPendingPrompts:new Map([['s',[item]]]),hostResumes:new Map([['s',true]])};
+    const context = {state,saveHostPendingPrompts(){},followQueuedHostTurn(){},
+      enqueueHostTurn(){ calls.push('queue'); },
+      api:async (path, options) => {
+        if (options) {
+          calls.push(path);
+          if (outcome==='unavailable') throw Object.assign(Error(), {code:'steer_unavailable'});
+          throw Error('connection lost');
+        }
+        calls.push(path);
+        return {status:'completed',request_id:outcome==='lost'?'live':'other'};
+      }};
+    vm.runInNewContext(extractFunction('sendLiveHostTurn'), context);
+    await context.sendLiveHostTurn('s',item);
+    assert.equal(calls[0],'/api/host-sessions/s/steer');
+    assert.equal(calls.length,2);
+    assert.equal(calls[1],outcome==='unavailable'?'queue':'/api/host-sessions/s/resume?request_id=live');
+    assert.equal(Boolean(item.queued),outcome==='unavailable');
+    assert.equal(Boolean(item.completed),outcome==='lost');
+    assert.equal(Boolean(item.failed),outcome==='unknown');
+  }
 });

@@ -128,8 +128,10 @@
                 <button id="attachBtn" class="toolbar-btn attach-button" type="button" aria-label="Attach files" title="Attach files"><svg aria-hidden="true" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 11.5 12 20a6 6 0 0 1-8.5-8.5l9-9a4 4 0 0 1 5.7 5.7l-9 9a2 2 0 0 1-2.8-2.8l8-8"/></svg></button>
                 <button id="voiceBtn" class="voice-button" type="button" title="Start voice input" aria-label="Voice input" aria-pressed="false"><svg aria-hidden="true" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4M9 22h6"/></svg></button>
                 <button id="objectiveToggleBtn" class="toolbar-btn" type="button" aria-controls="objectiveInput" aria-expanded="false" title="Set an objective for the next run or meeting">Objective</button>
+                <button type="button" class="toolbar-btn" id="turnPermission" hidden></button>
                 <select id="hostTurnModel" aria-label="Model for this message" title="Model for this message" hidden><option value="">Session default</option></select>
                 <span id="voiceStatus" class="voice-status" aria-live="polite" hidden><span class="voice-status-dot"></span><span id="voiceStatusText"></span></span>
+                <button type="button" id="queueBtn" class="secondary-button" hidden title="Send after the current turn finishes">Queue</button>
                 <button id="sendBtn" class="send-button">Send</button>
               </div>
             </div>
@@ -370,6 +372,13 @@
     <script src="./interactions.js"></script>
     <script src="./generative-ui.js"></script>
     <script src="./chatmode.js"></script>
+    <dialog id="modeDialog" aria-labelledby="modeHeading">
+      <h2 id="modeHeading">Next turn permissions</h2>
+      <p id="modeInfo"></p>
+      <div id="modeOptions"></div>
+      <form method="dialog"><button>Cancel</button></form>
+    </dialog>
+    <script src="./session-commands.js"></script>
     <script src="./app.js"></script>
   </body>
 </html>

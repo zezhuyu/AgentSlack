@@ -220,6 +220,33 @@ In a native session, choose a model beside Send for the next message.
 Each queued message keeps its selection. **Session default** leaves the
 model flag unset, so the CLI can inherit its previous selection.
 
+### Commands and files in native sessions
+
+Type `/` in the Mac or web composer to see commands for the selected agent.
+Tap a suggestion or use the arrow keys and Tab, then add any arguments and send.
+`/help`, `/status`, `/model`, `/new` and `/stop` act inside Agent Slack.
+`/stop` applies to turns Agent Slack controls. Shortcuts like Codex `/diff`
+and Claude `/plan` send prompts. The menu also includes installed skills
+and Claude command files. Interactive terminal menus remain in the CLI.
+
+- Send `/permissions` (or `/permission`) to pick permissions for your next
+  message in this session. Codex supports read-only and workspace-write.
+  Claude Code supports standard approvals, plan mode and automatic edit
+  acceptance. A queued message keeps its selection on retry.
+- Send `/context` to see the last recorded token count and transcript size.
+  Claude counts include cached input. Codex also shows the context limit
+  when the transcript includes it.
+- Send `/compact` to request native compaction. Codex uses the app-server
+  protocol and requires an available thread. Claude accepts optional focus
+  instructions. Wait for the provider to confirm completion.
+
+Use the paperclip, paste, or drop files into a chat. A signed-in browser on
+another device can upload up to ten files of 50 MB each per message.
+The Mac stores the files and sends their local paths to the agent. Files
+can be sent without text. Wait for uploads to finish before switching chats.
+Switching during upload keeps the unsent draft in the original chat until
+you reload the page.
+
 ### Remote native host sessions
 
 The ChatGPT/OpenAI MCP tunnel can optionally expose native Claude Code and
@@ -455,6 +482,13 @@ hook's synchronous decision is the permission gate. Hook payloads can contain
 commands and file paths, so keep the token private and protect access to the
 Agent Slack account.
 
+For Claude Code plans, review the live permission card and select **Yes, and use
+auto mode** or **Yes, manually approve edits**. Both approve the plan and apply
+the chosen mode to the current Claude session only. To stay in plan mode, type
+feedback and choose **Send**. If the request expires, answer in Claude Code.
+Questions and plans wait up to 540 s for an answer; other tools 100 s.
+`<data-root>/hook-debug.jsonl` records each hook outcome (no tool input or token).
+
 Imported project sidebars list host sessions under their project root; the
 global Host Sessions view lists sessions outside imported roots. Session
 notifications link to the corresponding host conversation. Managed Agent Slack
@@ -537,3 +571,7 @@ are read from the original transcript. Tool approvals stay in the terminal.
 Stopping the wait in Agent Slack does not interrupt the shared Claude process.
 If delivery is uncertain, check the terminal before resending. Ordinary
 `claude` sessions cannot retroactively enable the channel.
+
+## License
+
+Agent Slack is available under the [MIT License](LICENSE).

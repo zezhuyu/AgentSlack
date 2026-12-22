@@ -123,7 +123,7 @@ test("composer uploads selected files before posting attachment ids", () => {
   assert.match(appSource, /URL\.createObjectURL/);
   assert.match(appSource, /URL\.revokeObjectURL/);
   assert.match(appSource, /uploadError/);
-  assert.match(styles, /\.host-session-open #attachBtn/);
+  assert.doesNotMatch(styles, /\.host-session-open #attachBtn/);
   assert.match(styles, /\.attach-button, \.pending-attachment button\s*\{[^}]*min-width: 40px[^}]*min-height: 40px/);
   assert.match(styles, /message-input-wrap\.drag-active/);
   assert.match(styles, /\.pending-attachments/);

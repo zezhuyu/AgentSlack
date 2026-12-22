@@ -99,6 +99,7 @@ test('a refreshed list without the missing id shows a friendly error and retry a
     hostSessionId: 'missing', hostSessions: [], hostSessionsView: false };
   const context = {
     state,
+    appendPendingUserRow: (body, note, item) => messages.appendChild(item),
     api: async () => { throw notFound(); },
     loadAllSessions: async () => { state.hostSessions = []; },
     document: { querySelectorAll: () => [], createElement: (tag) => { const item = new Element(tag); made.push(item); return item; } },
@@ -111,8 +112,9 @@ test('a refreshed list without the missing id shows a friendly error and retry a
   await context.runResume('missing', 'try again', { requestId: 'request-2' });
 
   const error = messages.children[0];
-  assert.match(error.textContent, /no longer available/i);
-  assert.equal(error.children[0].textContent, 'Retry');
+  assert.match(error.error, /no longer available/i);
+  assert.equal(error.body, 'try again');
+  assert.equal(state.hostPendingPrompts.get('missing')[0], error);
 });
 
 test('a lost POST acknowledgement reconnects to the matching job without sending twice', async () => {
@@ -156,4 +158,65 @@ test('temporary gateway failures retry reads without replaying writes or authent
   assert.equal(signIns, 1);
   await assert.rejects(context.api('/api/servers'), { status: 502 });
   assert.equal(replies.length, 0);
+});
+
+test('one failed run cannot fail an independently accepted queued request', async () => {
+  const items=[{request_id:'a'}, {request_id:'b',queued:true,accepted:true}];
+  const state={hostSessionId:null,hostPendingPrompts:new Map([['s',items]]),hostResumes:new Map([['s',true]]),
+    hostResumeAliases:new Map(),hostSessions:[]};
+  const context={state,document:{querySelectorAll:()=>[]},saveHostPendingPrompts(){},loadAllSessions:async()=>{},
+    waitForHostSessionResume:async()=>{throw new Error('failed')}};
+  vm.runInNewContext(extractFunction('resumeHostSessionInBackground'),context);
+  await context.resumeHostSessionInBackground('s','',{attach:true,requestId:'a'});
+  assert.equal(items[0].failed,true);
+  assert.ok(!items[1].failed);
+});
+
+test('stored stale failures recover by exact receipt only, without posting', async () => {
+  for (const [id,status] of [['q','completed'],['q','running'],['other','completed'],['q','cancelled']]) {
+    const item={request_id:'q',failed:true,queued:true,error:'Queue stopped'};
+    const context={checkedFailures:new WeakSet(),state:{hostPendingPrompts:new Map([['s',[item]]])},
+      saveHostPendingPrompts(){},followQueuedHostTurn(){},api:async(path,opts)=>{
+        assert.equal(opts,undefined);
+        assert.equal(path,'/api/host-sessions/s/resume?request_id=q');
+        return {request_id:id,status};
+      }};
+    vm.runInNewContext(extractFunction('reconcileFailedPrompt'),context);
+    await context.reconcileFailedPrompt('s',item);
+    if(id==='other'||status==='cancelled') assert.equal(item.failed,true);
+    else {
+      assert.ok(item.accepted && !item.failed && !item.error);
+      assert.equal(item.queued,status==='running');
+    }
+  }
+});
+
+test('a project message acknowledged by its stored key clears after a gateway failure', async () => {
+  const item={chatId:'c',body:'hello',files:[],requestId:'abc',row:{querySelector:()=>({})}};
+  let posts=0;
+  const context={state:{projectQueue:[item]},isCurrentProjectTurn:()=>true,$:()=>({}),openChat:async()=>{},
+    api:async(path,options)=>{
+      if(options.method==='POST'){
+        posts++;
+        assert.equal(JSON.parse(options.body).idempotency_key,'abc');
+        throw Object.assign(new Error('gateway'),{status:502});
+      }
+      return {messages:[{metadata:{idempotency_key:'abc'}}]};
+    }};
+  vm.runInNewContext(extractFunction('drainProjectQueue'),context);
+  await context.drainProjectQueue();
+  assert.equal(posts,1);
+  assert.equal(context.state.projectQueue.length,0);
+});
+
+test('an earlier failed project question stays inline without blocking the next send', async () => {
+  const old = {failed:true, body:'old'};
+  const next = {body:'next',chatId:'c',files:[],requestId:'next',row:{querySelector:()=>({})}};
+  const sent = [];
+  const context = {state:{projectQueue:[old,next]},isCurrentProjectTurn:()=>true,$:()=>({}),
+    openChat:async()=>{},api:async(path,options)=>sent.push(JSON.parse(options.body).body)};
+  vm.runInNewContext(extractFunction('drainProjectQueue'),context);
+  await context.drainProjectQueue();
+  assert.deepEqual(sent,['next']);
+  assert.deepEqual(context.state.projectQueue,[old]);
 });

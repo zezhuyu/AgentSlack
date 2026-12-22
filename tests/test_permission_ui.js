@@ -8,7 +8,7 @@ const css = fs.readFileSync("static/styles.css", "utf8");
 
 test("permission cards poll while visible and expose the pending count", () => {
   assert.match(app, /window\.setInterval\(\(\) => \{ if \(!document\.hidden\) loadPermissions\(\); \}, 3000\)/);
-  assert.match(app, /const payload = await api\("\/api\/permissions"\)/);
+  assert.match(app, /const payload = await sharedRead\("\/api\/permissions"\)/);
   assert.match(html, /id="permissionCount"/);
   assert.match(html, /id="permissionCards"/);
 });

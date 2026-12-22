@@ -92,10 +92,99 @@ def _attachment_role(content_type: str) -> str:
     return "reference"
 
 
-class AgentSlackApp:
+class UploadStore:
+    """File storage shared by project chats and project-independent native sessions."""
+
     MAX_UPLOAD_BYTES = 50 * 1024 * 1024
     MAX_ATTACHMENTS_PER_MESSAGE = 10
 
+    def __init__(self, data_root: Path):
+        self.data_root = data_root
+
+    def store_upload(self, filename: str, content_type: str, content: bytes) -> dict[str, Any]:
+        if not content:
+            raise ValueError("Upload is empty")
+        if len(content) > self.MAX_UPLOAD_BYTES:
+            raise ValueError("Upload exceeds the 50 MB limit")
+        safe_name = self._safe_upload_filename(filename)
+        if safe_name.casefold() == "metadata.json":
+            safe_name = "uploaded-metadata.json"
+        attachment_id = uuid4().hex
+        upload_dir = (self.data_root / "uploads" / attachment_id).resolve()
+        upload_dir.mkdir(parents=True, exist_ok=False)
+        file_path = upload_dir / safe_name
+        file_path.write_bytes(content)
+        metadata = {
+            "attachment_id": attachment_id,
+            "filename": safe_name,
+            "content_type": str(content_type or "application/octet-stream").split(";", 1)[0].strip()
+            or "application/octet-stream",
+            "size": len(content),
+        }
+        (upload_dir / "metadata.json").write_text(
+            json.dumps(metadata, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        return {**metadata, "path": str(file_path.resolve())}
+
+    def get_upload_path(self, attachment_id: str) -> tuple[Path, dict[str, Any]] | None:
+        """Resolve an attachment through its opaque ID, never a client path."""
+        if not re.fullmatch(r"[0-9a-f]{32}", str(attachment_id or "")):
+            return None
+        uploads_root = (self.data_root / "uploads").resolve()
+        upload_dir = (uploads_root / attachment_id).resolve()
+        metadata_path = upload_dir / "metadata.json"
+        if not upload_dir.is_relative_to(uploads_root) or not metadata_path.is_file():
+            return None
+        try:
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            filename = self._safe_upload_filename(str(metadata["filename"]))
+        except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+            return None
+        file_path = (upload_dir / filename).resolve()
+        if not file_path.is_relative_to(upload_dir) or not file_path.is_file():
+            return None
+        return file_path, {**metadata, "filename": filename}
+
+    def resolve_uploads(self, attachment_ids: list[str] | None) -> list[dict[str, Any]]:
+        unique_ids = list(dict.fromkeys(str(value).strip() for value in attachment_ids or [] if str(value).strip()))
+        if len(unique_ids) > self.MAX_ATTACHMENTS_PER_MESSAGE:
+            raise ValueError(f"Messages support at most {self.MAX_ATTACHMENTS_PER_MESSAGE} attachments")
+        attachments = []
+        for attachment_id in unique_ids:
+            resolved = self.get_upload_path(attachment_id)
+            if resolved is None:
+                raise ValueError(f"Unknown attachment: {attachment_id}")
+            file_path, metadata = resolved
+            attachments.append(
+                {
+                    "attachment_id": attachment_id,
+                    "filename": metadata["filename"],
+                    "path": str(file_path),
+                    "content_type": str(metadata.get("content_type") or "application/octet-stream"),
+                    "size": file_path.stat().st_size,
+                }
+            )
+        return attachments
+
+    @staticmethod
+    def _safe_upload_filename(filename: str) -> str:
+        leaf = Path(str(filename or "").replace("\\", "/")).name.strip()
+        leaf = re.sub(r"[\x00-\x1f\x7f]", "_", leaf)
+        leaf = re.sub(r"[:/]", "_", leaf)
+        if leaf in {"", ".", ".."}:
+            leaf = "attachment"
+        if len(leaf) > 180:
+            suffix = Path(leaf).suffix[:20]
+            leaf = f"{leaf[: max(1, 180 - len(suffix))]}{suffix}"
+        return leaf
+
+
+class SteerUnavailable(RuntimeError):
+    """No live input was attempted. The client can safely queue the message."""
+
+
+class AgentSlackApp(UploadStore):
     def __init__(
         self,
         project_root: Path,
@@ -107,7 +196,7 @@ class AgentSlackApp:
     ):
         self.project_root = project_root
         self.app_root = app_root
-        self.data_root = data_root or self.app_root / "data"
+        super().__init__(data_root or self.app_root / "data")
         # Push subscriptions are global to the install (push.json beside auth.json), not per agent server.
         self.push_root = push_root or self.data_root
         self.static_root = self.app_root / "static"
@@ -653,49 +742,6 @@ class AgentSlackApp:
         self._append_system_message(chat["chat_id"], f"Chat created for: {', '.join(member_ids)}")
         return self.storage.get_chat(chat["chat_id"]) or chat
 
-    def store_upload(self, filename: str, content_type: str, content: bytes) -> dict[str, Any]:
-        if not content:
-            raise ValueError("Upload is empty")
-        if len(content) > self.MAX_UPLOAD_BYTES:
-            raise ValueError("Upload exceeds the 50 MB limit")
-        safe_name = self._safe_upload_filename(filename)
-        attachment_id = uuid4().hex
-        upload_dir = (self.data_root / "uploads" / attachment_id).resolve()
-        upload_dir.mkdir(parents=True, exist_ok=False)
-        file_path = upload_dir / safe_name
-        file_path.write_bytes(content)
-        metadata = {
-            "attachment_id": attachment_id,
-            "filename": safe_name,
-            "content_type": str(content_type or "application/octet-stream").split(";", 1)[0].strip()
-            or "application/octet-stream",
-            "size": len(content),
-        }
-        (upload_dir / "metadata.json").write_text(
-            json.dumps(metadata, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        return {**metadata, "path": str(file_path.resolve())}
-
-    def get_upload_path(self, attachment_id: str) -> tuple[Path, dict[str, Any]] | None:
-        """Resolve an attachment through its opaque ID, never a client path."""
-        if not re.fullmatch(r"[0-9a-f]{32}", str(attachment_id or "")):
-            return None
-        uploads_root = (self.data_root / "uploads").resolve()
-        upload_dir = (uploads_root / attachment_id).resolve()
-        metadata_path = upload_dir / "metadata.json"
-        if not upload_dir.is_relative_to(uploads_root) or not metadata_path.is_file():
-            return None
-        try:
-            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-            filename = self._safe_upload_filename(str(metadata["filename"]))
-        except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
-            return None
-        file_path = (upload_dir / filename).resolve()
-        if not file_path.is_relative_to(upload_dir) or not file_path.is_file():
-            return None
-        return file_path, {**metadata, "filename": filename}
-
     def store_created_artifact(self, source: Path) -> dict[str, Any] | None:
         if not self._is_shareable_artifact(source) or _is_noise_path(source):
             return None
@@ -762,50 +808,6 @@ class AgentSlackApp:
         """
         return resolve_within_path(self.project_root, raw_path)
 
-    def resolve_uploads(self, attachment_ids: list[str] | None) -> list[dict[str, Any]]:
-        unique_ids = list(dict.fromkeys(str(value).strip() for value in attachment_ids or [] if str(value).strip()))
-        if len(unique_ids) > self.MAX_ATTACHMENTS_PER_MESSAGE:
-            raise ValueError(f"Messages support at most {self.MAX_ATTACHMENTS_PER_MESSAGE} attachments")
-        attachments = []
-        uploads_root = (self.data_root / "uploads").resolve()
-        for attachment_id in unique_ids:
-            if not re.fullmatch(r"[0-9a-f]{32}", attachment_id):
-                raise ValueError(f"Unknown attachment: {attachment_id}")
-            upload_dir = (uploads_root / attachment_id).resolve()
-            metadata_path = upload_dir / "metadata.json"
-            if not upload_dir.is_relative_to(uploads_root) or not metadata_path.is_file():
-                raise ValueError(f"Unknown attachment: {attachment_id}")
-            try:
-                metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-                filename = self._safe_upload_filename(str(metadata["filename"]))
-                file_path = (upload_dir / filename).resolve()
-            except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError):
-                raise ValueError(f"Unknown attachment: {attachment_id}") from None
-            if not file_path.is_relative_to(upload_dir) or not file_path.is_file():
-                raise ValueError(f"Unknown attachment: {attachment_id}")
-            attachments.append(
-                {
-                    "attachment_id": attachment_id,
-                    "filename": filename,
-                    "path": str(file_path),
-                    "content_type": str(metadata.get("content_type") or "application/octet-stream"),
-                    "size": file_path.stat().st_size,
-                }
-            )
-        return attachments
-
-    @staticmethod
-    def _safe_upload_filename(filename: str) -> str:
-        leaf = Path(str(filename or "").replace("\\", "/")).name.strip()
-        leaf = re.sub(r"[\x00-\x1f\x7f]", "_", leaf)
-        leaf = re.sub(r"[:/]", "_", leaf)
-        if leaf in {"", ".", ".."}:
-            leaf = "attachment"
-        if len(leaf) > 180:
-            suffix = Path(leaf).suffix[:20]
-            leaf = f"{leaf[: max(1, 180 - len(suffix))]}{suffix}"
-        return leaf
-
     def add_user_message(
         self,
         chat_id: str,
@@ -813,6 +815,7 @@ class AgentSlackApp:
         author_label: str = "You",
         attachment_ids: list[str] | None = None,
         idempotency_key: str | None = None,
+        *, steer_if_busy: bool = False, steer_run_id: str = "",
     ) -> dict[str, Any]:
         key = str(idempotency_key or "").strip()
         with self._chat_interaction_lock:
@@ -828,16 +831,25 @@ class AgentSlackApp:
             metadata = {"attachments": attachments} if attachments else {}
             if key:
                 metadata["idempotency_key"] = key
-            chat = self.storage.append_message(
-                chat_id,
-                {
-                    "author_type": "user",
-                    "author_id": "user",
-                    "author_label": author_label,
-                    "body": body.strip(),
-                    "metadata": metadata,
-                },
-            )
+            message = {
+                "author_type": "user",
+                "author_id": "user",
+                "author_label": author_label,
+                "body": body.strip(),
+                "metadata": metadata,
+            }
+            if steer_if_busy:
+                if not key:
+                    raise ValueError("Live messages require an idempotency key")
+                with self._run_state_lock:
+                    matches = [rid for rid, run in self._active_run_states.items()
+                               if run["chat_id"] == chat_id and (not steer_run_id or rid == steer_run_id)]
+                    run_id = matches[0] if len(matches) == 1 else None
+                    runner = self._run_orchestrators.get(run_id) if run_id else None
+                if not runner or not runner.steer_run(run_id, message):
+                    raise SteerUnavailable("This run cannot accept live input. Queue the message instead.")
+                metadata["steered_run_id"] = run_id
+            chat = self.storage.append_message(chat_id, message)
         for member_id in chat.get("member_ids", []):
             self.update_agent_memory(member_id)
         return chat
@@ -1398,17 +1410,18 @@ class AgentSlackApp:
                             "content": {"text": body, "ui": ui_spec, "approvals": ui_approvals},
                             "status": "ready",
                         }
-                    chat = self.storage.append_message(
-                        run_chat_id,
-                        {
-                            "author_type": "agent",
-                            "message_id": message_id,
-                            "author_id": agent_id,
-                            "author_label": label,
-                            "body": body,
-                            "metadata": metadata,
-                        },
-                    )
+                    with self._chat_interaction_lock:
+                        chat = self.storage.append_message(
+                            run_chat_id,
+                            {
+                                "author_type": "agent",
+                                "message_id": message_id,
+                                "author_id": agent_id,
+                                "author_label": label,
+                                "body": body,
+                                "metadata": metadata,
+                            },
+                        )
                     if ui_spec:
                         event = {**event, "body": body, "ui": ui_spec, "message_id": message_id}
                         yield {

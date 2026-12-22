@@ -8,7 +8,8 @@ const html = fs.readFileSync("static/index.html", "utf8");
 test("project sidebar renders host sessions with the shared row and five-second poll", () => {
   assert.match(html, /id="projectHostSessionsSection"/);
   assert.match(app, /function renderHostSessionRow\(session\)/);
-  assert.match(app, /list\.replaceChildren\(\.\.\.sessions\.map\(renderHostSessionRow\)\)/);
+  assert.match(app, /updateSessionRows\(list, sessions\)/);
+  assert.match(app, /const next = renderHostSessionRow\(session\)/);
   assert.match(app, /mostSpecificServer\(session\.project_root\)\?\.server_id === server\.server_id/);
   assert.match(app, /!document\.hidden && \(state\.hostSessionsView \|\| state\.activeServerId\)\) loadAllSessions\(\)/);
 });

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import http.client
 import io
+import json
+from concurrent.futures import ThreadPoolExecutor
 import tempfile
 import threading
 import unittest
@@ -49,6 +51,45 @@ class BasePathTests(unittest.TestCase):
         result = response.status, dict(response.getheaders()), response.read()
         connection.close()
         return result
+
+    def test_authenticated_sidebar_and_sanitized_disconnect(self):
+        for secret, expected in [("base-path-test-secret", True), ("", False)]:
+            _, _, body = self.request("GET", "/api/v1/auth/status", headers={"X-Agent-Slack-Desktop": secret})
+            self.assertEqual(json.loads(body)["authenticated"], expected)
+        with patch.object(_Handler.manager, "list_servers", return_value=[]) as listing:
+            self.assertEqual(self.request("GET", "/api/servers")[0], 200)
+            listing.assert_called_once_with(background=True)
+        handler = object.__new__(_Handler)
+        handler._prepare_path = lambda: (object(), "/api/servers/private-name/logo?secret")
+        handler._request_authorized = lambda: False
+        handler._json = lambda *args, **kwargs: (_ for _ in ()).throw(BrokenPipeError())
+        with patch("sys.stderr", new_callable=io.StringIO) as log:
+            handler.do_GET()
+            self.assertRegex(log.getvalue(), r"^\d{4}-\d\d-\d\dT.*GET /api/servers/\* disconnected")
+            self.assertNotIn("private-name", log.getvalue())
+
+    def test_concurrent_tabs_share_one_session_scan(self):
+        entered, release = threading.Event(), threading.Event()
+        def scan():
+            entered.set()
+            self.assertTrue(release.wait(3))
+            return []
+        with patch("agent_slack.server.list_host_sessions", side_effect=scan) as scans, ThreadPoolExecutor(2) as pool:
+            first = pool.submit(self.server.host_session_snapshot)
+            self.assertTrue(entered.wait(2))
+            waiting = threading.Event()
+            original = self.server._scan.result
+            def result(timeout):
+                waiting.set()
+                return original(timeout)
+            with patch.object(self.server._scan, "result", side_effect=result):
+                second = pool.submit(self.server.host_session_snapshot)
+                self.assertTrue(waiting.wait(2))
+                release.set()
+                self.assertEqual(first.result(), second.result())
+            scans.assert_called_once()
+            self.server.host_session_snapshot()
+            self.assertEqual(scans.call_count, 2)
 
     def test_root_and_prefixed_api_and_static_routes_work(self) -> None:
         for path in ("/api/health", "/agent_slack/api/health"):

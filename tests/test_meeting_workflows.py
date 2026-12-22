@@ -613,3 +613,42 @@ def test_disconnected_client_can_query_running_task_and_later_receive_saved_resu
             server_id,
             f"/api/runs/active?chat_id={chat['chat_id']}",
         ) == {"runs": []}
+
+
+def test_project_steer_is_scoped_idempotent_and_never_starts_a_second_run(tmp_path, monkeypatch):
+    import io
+
+    monkeypatch.setenv("AGENT_SLACK_CLI", "offline")
+    with _running_server(tmp_path) as (base, server_id):
+        app = _Handler.manager.active_app()
+        chat = app.create_chat("Live", ["coordinator"], kind="direct")
+        cid = chat["chat_id"]
+        path = f"/api/chats/{cid}/messages"
+        payload = {"steer_if_busy": True, "body": "change scope", "idempotency_key": "followup-1"}
+        runner = app.orchestrator
+        runner.prepare_run("r")
+        app._run_orchestrators["r"] = runner
+        app._begin_run_state("r", cid, "respond", "coordinator")
+        pipe = io.StringIO()
+        runner._active_runs["r"]["stdin"] = pipe
+        with pytest.raises(HTTPError) as unsupported:
+            _request(base, server_id, path, payload)
+        assert unsupported.value.code == 409
+        assert app.storage.get_chat(cid)["messages"] == chat["messages"]
+        runner.backend = "claude"
+        with pytest.raises(HTTPError) as stale:
+            _request(base, server_id, path, {**payload, "steer_run_id": "wrong"})
+        assert stale.value.code == 409
+        assert not pipe.getvalue()
+        for _ in range(2):
+            response = _request(base, server_id, path, payload)
+            assert len(response["messages"]) == len(chat["messages"]) + 1
+            assert response["messages"][-1]["metadata"]["steered_run_id"] == "r"
+        frame = json.loads(pipe.getvalue())
+        assert frame["message"]["content"][0]["text"] == "[You] change scope"
+        assert list(runner._active_runs) == ["r"]
+        runner._active_runs["r"]["cancel_requested"] = True
+        with pytest.raises(HTTPError) as stopping:
+            _request(base, server_id, path, {**payload, "idempotency_key": "followup-2"})
+        assert stopping.value.code == 409
+        assert len(app.storage.get_chat(cid)["messages"]) == len(chat["messages"]) + 1
